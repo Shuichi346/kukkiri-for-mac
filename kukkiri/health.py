@@ -23,6 +23,14 @@ def _gb(n: float) -> str:
 
 
 def ram_bytes() -> tuple[int | None, int | None]:
+    if sys.platform == "darwin":
+        try:
+            import psutil
+
+            memory = psutil.virtual_memory()
+            return memory.available, memory.total
+        except (ImportError, OSError):
+            return None, None
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -42,6 +50,11 @@ def ram_bytes() -> tuple[int | None, int | None]:
 
 
 def _system_memory() -> list[str]:
+    if sys.platform == "darwin":
+        available, total = ram_bytes()
+        if available is None or total is None:
+            return []
+        return [f"RAM available {_gb(available)}/{_gb(total)} GiB"]
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -71,7 +84,10 @@ def _system_memory() -> list[str]:
         return out
     try:
         info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
-        kb = lambda k: int(info[k].split()[0]) * 1024
+
+        def kb(k):
+            return int(info[k].split()[0]) * 1024
+
         out = [f"RAM free {_gb(kb('MemAvailable'))}/{_gb(kb('MemTotal'))} GB"]
         status = dict(line.split(":", 1) for line in open("/proc/self/status") if ":" in line)
         out.append(f"process RAM {_gb(int(status['VmRSS'].split()[0]) * 1024)} GB")
@@ -93,6 +109,10 @@ def sample() -> str:
             if reserved > total or free < 0.3 * 2**30:
                 gpu += ", CARD FULL: on Windows the rest spills into system RAM (slow)"
             parts.append(gpu)
+        elif sys.platform == "darwin" and torch.backends.mps.is_available():
+            live = torch.mps.current_allocated_memory()
+            driver = torch.mps.driver_allocated_memory()
+            parts.append(f"Apple GPU (MPS) {_gb(live)} GiB in tensors, {_gb(driver)} GiB including Metal allocations")
     except Exception:
         pass
     parts += _system_memory()
@@ -125,8 +145,13 @@ def set_progress(stage: str, done: int = 0, total: int = 0) -> None:
         _progress.update(stage=stage, done=done, total=total, since=time.time())
 
 
-def start_heartbeat() -> None:
-    every = float(os.environ.get("KUKKIRI_HEALTH_S", "300"))
+def last_progress_time() -> float:
+    """Include work within a clip before any output frame can be written."""
+    return _progress["since"]
+
+
+def start_heartbeat(default_s: int = 300) -> None:
+    every = float(os.environ.get("KUKKIRI_HEALTH_S", default_s))
     if _beat or every <= 0:
         return
 
@@ -138,7 +163,8 @@ def start_heartbeat() -> None:
             if last[0] == p["stage"] and p["done"] > last[1]:
                 where += f", {(p['done'] - last[1]) / (now - last[2]):.1f} per second since the last line"
             idle = now - p["since"]
-            if idle > every * 0.9:
+            grace = 90 if p["stage"] in ("kiyo-ltx encoding", "kiyo-ltx decoding") else 0
+            if idle > max(grace, every * 0.9):
                 where += f", no visible progress for {idle / 60:.1f} min"
             last = (p["stage"], p["done"], now)
             report(where)

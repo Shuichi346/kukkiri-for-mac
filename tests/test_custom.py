@@ -263,6 +263,7 @@ def gui(tmp_path, monkeypatch):
     from kukkiri import gui
 
     ini = str(tmp_path / "kukkiri.ini")
+    monkeypatch.setattr(gui, "system_language", lambda locale: "en")
     monkeypatch.setattr(gui, "QSettings", lambda *_a: QtCore.QSettings(ini, QtCore.QSettings.Format.IniFormat))
     monkeypatch.setattr(gui, "_nvidia_gpus", lambda: [(0, "GPU", 24.0)])
     monkeypatch.setattr(gui, "ask_custom_check", lambda folder, model, weights: {"detector": None, "lora": None})

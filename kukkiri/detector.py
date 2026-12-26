@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import os
-
 import logging
+import os
 from dataclasses import dataclass
 from enum import Enum
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -30,10 +30,21 @@ logging.getLogger("rf-detr").addFilter(lambda r: "not optimized for inference" n
 MPS_BATCH = 8
 
 
-def _native_grid_sample() -> None:
+def _prepare_mps_detector(net) -> None:
     import sys
 
     import torch.nn.functional as F
+    from rfdetr import detr
+
+    net.export()
+    rewrite = getattr(detr, "_rewrite_for_mps_prediction", None)
+    if rewrite is not None:
+        # Newer RF-DETR stores the sampler on the attention layers themselves.
+        # Keep LayerScale separate to preserve ranking of near-tied proposals.
+        rewrite(net, fold_layer_scales=False)
+        return
+
+    # RF-DETR 1.10 looks up the sampler through module globals.
     from rfdetr.utilities import tensors
 
     gathers = getattr(tensors, "_bilinear_grid_sample", None)
@@ -54,6 +65,27 @@ class Detection:
     score: float
     label: int = 1
     mask: np.ndarray | None = None
+
+
+def _mps_grid_detections(pp, pred, sizes, threshold: float) -> list[list[Detection]]:
+    import torch
+
+    # Ranking a few hundred queries on the CPU avoids a GPU sync for each
+    # frame's variable-length results. Only copy the masks that survive.
+    small = {name: pred[name].cpu() for name in ("pred_logits", "pred_boxes")}
+    scores, labels, boxes, queries = pp.select_queries(small, sizes)
+    frames, ranks = torch.where(scores > threshold)
+    results: list[list[Detection]] = [[] for _ in range(len(scores))]
+    if not len(frames):
+        return results
+    masks = pred["pred_masks"]
+    indices = frames * masks.shape[1] + queries[frames, ranks]
+    selected = masks.flatten(0, 1).index_select(0, indices.to(masks.device))
+    kept = (selected > 0).cpu().numpy()
+    for f, r, mask in zip(frames.tolist(), ranks.tolist(), kept):
+        box = boxes[f, r].tolist()
+        results[f].append(Detection(tuple(map(int, box)), float(scores[f, r]), int(labels[f, r]), mask.copy()))
+    return results
 
 
 def _model_class(size: RFDETRSize):
@@ -92,13 +124,60 @@ def _checkpoint_resolution(weights: str | Path) -> int | None:
     return int(res) if res else None
 
 
+@cache
+def _mps_resize_shader():
+    import torch
+
+    # Fuse BGR -> RGB, conversion to float and align_corners=False bilinear
+    # resizing. Each thread reads only the four source pixels it needs, so
+    # even a 4K frame never needs a full-sized float intermediate.
+    try:
+        return torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void resize_rgb(
+                device float* dst, device const uchar* src,
+                constant int& height, constant int& width, constant int& res,
+                uint idx [[thread_position_in_grid]]
+            ) {
+                float u = max((float(idx % res) + 0.5f) * (float(width) / res) - 0.5f, 0.f);
+                float v = max((float(idx / res) + 0.5f) * (float(height) / res) - 0.5f, 0.f);
+                int x0 = int(u), y0 = int(v);
+                int x1 = min(x0 + 1, width - 1), y1 = min(y0 + 1, height - 1);
+                for (int c = 0; c < 3; ++c) {
+                    float tl = src[(y0 * width + x0) * 3 + c] / 255.f;
+                    float tr = src[(y0 * width + x1) * 3 + c] / 255.f;
+                    float bl = src[(y1 * width + x0) * 3 + c] / 255.f;
+                    float br = src[(y1 * width + x1) * 3 + c] / 255.f;
+                    dst[(2 - c) * res * res + idx] = mix(mix(tl, tr, u - x0), mix(bl, br, u - x0), v - y0);
+                }
+            }
+        """)
+    except (AttributeError, RuntimeError, SyntaxError) as exc:
+        logger.warning("Using PyTorch resize for the detector: %s", exc)
+        return None
+
+
 def _model_input(frames: list, dev, res: int):
     import torch
     import torch.nn.functional as F
 
+    inputs = [f if isinstance(f, torch.Tensor) else torch.from_numpy(f if f.flags.writeable else f.copy())
+              for f in frames]
+    if torch.device(dev).type == Device.MPS.value and all(
+        t.dtype == torch.uint8 and t.ndim == 3 and t.shape[-1] == 3 and 0 < t.numel() < 2**31 for t in inputs
+    ):
+        shader = _mps_resize_shader()
+        if shader is not None:
+            batch = torch.empty((len(inputs), 3, res, res), dtype=torch.float32, device=dev)
+            for src, dst in zip(inputs, batch):
+                h, w = src.shape[:2]
+                shader.resize_rgb(dst, src.to(dev, non_blocking=True).contiguous(), h, w, res, threads=res * res)
+            return batch
+
     out = []
-    for f in frames:
-        t = (f if isinstance(f, torch.Tensor) else torch.from_numpy(f)).to(dev, non_blocking=True)
+    for f in inputs:
+        t = f.to(dev, non_blocking=True)
         t = t.flip(-1).permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
         out.append(F.interpolate(t, size=(res, res), mode="bilinear", align_corners=False, antialias=False))
     return torch.cat(out)
@@ -186,7 +265,6 @@ class CensorDetector:
 
     def detect_frames_trt(self, frames_bgr: list, batch_size: int = 0) -> list[list[Detection]]:
         import torch
-        import torch.nn.functional as F
 
         if not hasattr(self, "_trt_ctx"):
             self._trt_init()
@@ -246,20 +324,24 @@ class CensorDetector:
 
     def detect_frames_fast(self, frames_bgr: list, batch_size: int = DETECT_BATCH_SIZE) -> list[list[Detection]]:
         import torch
-        import torch.nn.functional as F
 
         m = self.model
+        mps = m.model.device.type == Device.MPS.value
         if not getattr(self, "_warm", False):
-            m.predict(np.zeros((1080, 1920, 3), np.uint8), threshold=self.threshold, include_source_image=False)
+            if mps:
+                # Prepare the actual inference model directly, without first
+                # running a dummy prediction through the training sampler.
+                with torch.inference_mode(False), torch.no_grad():
+                    m.model.model.to(m.model.device).eval()
+                    try:
+                        _prepare_mps_detector(m.model.model)
+                    except (AttributeError, ImportError) as e:
+                        logger.warning(f"detector speedups not applied: {e!r}")
+            else:
+                m.predict(np.zeros((1080, 1920, 3), np.uint8), threshold=self.threshold, include_source_image=False)
             self._warm = True
-            if m.model.device.type == Device.MPS.value:
-                try:
-                    m.model.model.export()
-                    _native_grid_sample()
-                except (AttributeError, ImportError) as e:
-                    logger.warning(f"detector speedups not applied: {e!r}")
         net, pp, dev = m.model.model, m.model.postprocess, m.model.device
-        if dev.type == Device.MPS.value:
+        if mps:
             batch_size = min(batch_size, MPS_BATCH)
         res = int(m.model.resolution)
         mean = torch.tensor(m.means, device=dev).view(1, 3, 1, 1)
@@ -278,7 +360,14 @@ class CensorDetector:
                     if len(pred) == 3:
                         d["pred_masks"] = pred[2]
                     pred = d
-                sizes = torch.tensor([[H, W]] * x.shape[0], device=dev)
+                if mps and "pred_masks" in pred and not getattr(pp, "upsample_masks_to_image_size", True):
+                    if hasattr(pp, "select_queries"):
+                        sizes = torch.tensor([[H, W]] * len(fr), device="cpu")
+                        results.extend(_mps_grid_detections(pp, pred, sizes, self.threshold))
+                        continue
+                    # Older RF-DETR can only select queries and masks together.
+                    pred = {name: pred[name].cpu() for name in ("pred_logits", "pred_boxes", "pred_masks")}
+                sizes = torch.tensor([[H, W]] * x.shape[0], device=pred["pred_logits"].device)
                 outs = pp(pred, target_sizes=sizes, score_threshold=self.threshold)
                 for r in outs:
                     keep = r["scores"] > self.threshold

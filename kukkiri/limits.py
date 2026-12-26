@@ -51,6 +51,23 @@ def any_set() -> bool:
     return _num(GPU_MEMORY_ENV) > 0 or _num(RAM_ENV) > 0 or gpu_time() < 1.0
 
 
+def limit_mps_memory(installed_gb: float | None) -> None:
+    """Leave room for the OS, other apps, model files and the CPU video queue."""
+    if "PYTORCH_MPS_HIGH_WATERMARK_RATIO" in os.environ:
+        return
+    import torch
+
+    total = ram_gb(installed_gb)
+    if total is None or total <= 0:
+        return
+    # Metal and the video pipeline share physical memory. On a 24 GiB Mac
+    # cap the MPS allocator at 8 GiB, including its reusable allocations.
+    budget = gpu_gb(total / 3) * 2**30
+    recommended = torch.mps.recommended_max_memory()
+    if 0 < budget < recommended:
+        torch.mps.set_per_process_memory_fraction(budget / recommended)
+
+
 _APPLIED = []
 
 

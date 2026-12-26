@@ -139,6 +139,8 @@ def _setup_line(model: str, args=None) -> str:
             parts.append(f"driver {driver}")
         if rocm():
             parts.append(f"ROCm {torch.version.hip}")
+    elif pick() is Device.MPS:
+        parts.append("Apple GPU (MPS)")
     ram = _ram_gb()
     if ram:
         parts.append(f"{ram:.0f} GB RAM")
@@ -293,6 +295,8 @@ def _gpu_problem() -> str | None:
 
     if pick() is not Device.CUDA:
         return None
+    if sys.platform == "darwin" and not torch.backends.mps.is_available():
+        return "Apple GPU unavailable. Run Kukkiri.command on an Apple Silicon Mac with Metal access."
     if rocm():
         return None if torch.cuda.is_available() else "no usable AMD GPU found (ROCm). Check that ROCm sees it: rocminfo"
     if not torch.cuda.is_available():
@@ -312,7 +316,24 @@ def _gpu_problem() -> str | None:
     return None
 
 
-MAC_LTX_MIN_GB = 64
+MAC_LTX_MIN_GB = 24
+
+
+def _mac_ltx_problem() -> tuple[str, dict[str, str]] | None:
+    """Keep the check message and its values separate for the desktop UI."""
+    from importlib.util import find_spec
+
+    import torch
+
+    installed = _ram_gb()
+    if installed is not None and 0 < installed < MAC_LTX_MIN_GB:
+        return ("kiyo-ltx on a Mac needs {min} GB of memory (this one has {gb} GB). Use {other} instead",
+                {"min": str(MAC_LTX_MIN_GB), "gb": f"{installed:.0f}", "other": MODELS[0]})
+    if (any(find_spec(name) is None for name in ("ltx_core", "ltx_pipelines"))
+            or not hasattr(torch.mps, "_host_alias_storage") or not hasattr(torch, "_weight_int8pack_mm")):
+        return ("Run Kukkiri.command or install the Mac kiyo-ltx dependencies with {command}",
+                {"command": 'pip install -e ".[gui,ltx]"'})
+    return None
 
 
 def _restore(args) -> int:
@@ -340,15 +361,14 @@ def _restore(args) -> int:
               "without --vr on this machine", file=sys.stderr)
         return 1
     if is_ltx(version) and pick() is Device.MPS:
-        installed = _ram_gb()
-        if installed is not None and 0 < installed < MAC_LTX_MIN_GB:
-            print(f"error: {args.model} on a Mac needs {MAC_LTX_MIN_GB} GB of memory (this one has {installed:.0f} GB); "
-                  f"use {MODELS[0]} instead", file=sys.stderr)
-            return 1
         if args.full_frame:
             print("error: --full-frame does not work on a Mac yet", file=sys.stderr)
             return 1
-        print(f"note: {args.model} on Apple Silicon is experimental and slow (about 1 restored frame a second)", file=sys.stderr)
+        if problem := _mac_ltx_problem():
+            message, values = problem
+            print(f"error: {message.format(**values)}", file=sys.stderr)
+            return 1
+        print(f"note: {args.model} on Apple Silicon streams int8 weights (experimental)", file=sys.stderr)
     if is_ltx(version) and pick() is Device.CUDA:
         import torch
 
@@ -385,6 +405,8 @@ def _restore(args) -> int:
                 return 1
             os.environ[env] = f"{value:g}"
     limits.apply()
+    if pick() is Device.MPS:
+        limits.limit_mps_memory(_ram_gb())
     print(_setup_line(args.model, args), file=sys.stderr)
     from kukkiri.remaster import sweep_stale_work
 
@@ -707,7 +729,10 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
         while now - seen[0][0] > ETA_WINDOW_S:
             seen.pop(0)
         dt = now - seen[0][0]
-        fps = f", {(ev.frames_done - seen[0][1]) / dt:.0f} fps" if ev.stage == "remaster" and dt > 2 else ""
+        fps = ""
+        if ev.stage == "remaster" and dt > 2:
+            speed = (ev.frames_done - seen[0][1]) / dt
+            fps = f", {speed:.2f} fps" if 0 < speed < 1 else f", {speed:.0f} fps"
         if ev.stage != "preparing" and not first:
             first.append(now)
         print(f"\r{ev.stage}: {ev.pct:5.1f}%{eta}{fps}   ", end="", file=sys.stderr, flush=True)
@@ -867,6 +892,9 @@ def _explain(e: BaseException) -> str | None:
     import torch
 
     text = f"{type(e).__name__}: {e}"
+    if "mps backend out of memory" in text.lower():
+        return ("the Apple GPU ran out of unified memory. Close memory-intensive apps, turn on 'Limit to 1080p' "
+                "for 4K videos or choose kiyo-v4. " + _SEND_LOG)
     if isinstance(e, torch.OutOfMemoryError) or "OutOfMemoryError" in text or "CUDA out of memory" in text:
         from kukkiri import limits
 
@@ -932,7 +960,7 @@ def _check(args) -> int:
     import shutil
     import subprocess
 
-    from kukkiri.weights import RELEASES, copied_bytes, default_dir, download_size, files, is_component, is_ltx, missing, pending_bytes, place, verify, version_of
+    from kukkiri.weights import copied_bytes, default_dir, download_size, files, is_component, is_ltx, missing, pending_bytes, place, verify, version_of
 
     def emit(item, status, detail, item_args=None, **kw):
         print(json.dumps({"item": item, "item_args": item_args or {}, "status": status, "detail": detail, "args": kw},
@@ -948,7 +976,7 @@ def _check(args) -> int:
     if not nvidia:
         emit("Graphics card", "ok", "{name}", name={Device.MPS: "Apple GPU", Device.CPU: "CPU"}[pick()])
     elif problem:
-        if rocm():
+        if sys.platform == "darwin" or rocm():
             emit("Graphics card", "fail", "{name}", name=problem)
         elif not torch.cuda.is_available():
             emit("Graphics card", "fail", "no NVIDIA GPU found")
@@ -978,7 +1006,11 @@ def _check(args) -> int:
              free=f"{free:.1f}", total=f"{total:.1f}")
     if is_ltx(version):
         gb = torch.cuda.get_device_properties(0).total_memory / 2**30 if nvidia and not problem else 0.0
-        if not nvidia:
+        if pick() is Device.MPS:
+            why = _mac_ltx_problem()
+            detail, values = why or ("{name}, streamed int8 weights", {"name": "Apple GPU (MPS)"})
+            emit("{model} on this machine", "fail" if why else "ok", detail, {"model": "kiyo-ltx"}, **values)
+        elif not nvidia:
             emit("{model} on this machine", "fail", "needs an NVIDIA or AMD GPU: pick {other}", {"model": "kiyo-ltx"}, other=MODELS[0])
         elif problem:
             pass

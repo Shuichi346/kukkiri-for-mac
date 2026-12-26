@@ -1,9 +1,15 @@
 import os
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from kukkiri import remaster
+
+
+@pytest.fixture(autouse=True)
+def discrete_card(monkeypatch):
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
 
 
 def test_staged_mode_defaults_kiyo_to_batch_1(monkeypatch):

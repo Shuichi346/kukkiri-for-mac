@@ -1,194 +1,157 @@
-<img src="docs/media/logo.png" width="96" alt="kukkiri logo">
+<table>
+  <thead>
+    <tr>
+      <th style="text-align:center"><a href="README_ja.md">日本語</a></th>
+      <th style="text-align:center"><a href="README.md">English</a></th>
+    </tr>
+  </thead>
+</table>
 
-# kukkiri
+# Kukkiri for Mac
 
-Restore mosaic-censored video. kukkiri finds the pixelated areas in every frame, follows them through the scene and
-rebuilds what is under them, then writes the result back into the original video with its sound. It streams the
-video, so a two-hour film needs no more memory than a two-minute clip.
+Restore pixelated areas in videos on an Apple Silicon Mac. This experimental fork of
+[treehog2/kukkiri](https://github.com/treehog2/kukkiri) runs locally using PyTorch and Metal.
+It tracks mosaic regions across frames, blends the generated details into the video and keeps the audio.
 
-It also works the other way: [`kukkiri add-mosaic`](#add-mosaics) adds a block mosaic over the areas that are
-normally censored.
+Start with **kiyo-v4** for speed. On a Mac with **24 GB or more** of unified memory, try **kiyo-ltx-v1.2**
+for larger mosaics. Click the blue **Advanced** button and choose **Model** to switch.
 
-> **kukkiri is in beta.** Please expect some issues and regular updates.
+## Compare the models
 
-[![original, mosaic and kukkiri side by side](docs/media/strawberry.webp)](docs/media/strawberry.mp4)
+<p align="center">
+  <img src="githubreadme/strawberry-mac-comparison.gif" width="480" alt="Chocolate pours onto a strawberry. The top row shows the original and pixelated input. Below, kiyo-v4 softens the seeds while kiyo-ltx-v1.2 draws sharper seeds.">
+</p>
 
-*Left to right: original, mosaic, kukkiri (kiyo-ltx-v1, `--sensitivity high`). An AI-generated clip with a synthetic mosaic; click for the full-quality video.*
+The top row shows an AI-generated reference and the same scene with a synthetic mosaic.
+The bottom row shows synchronized crops from two Mac exports. Watch the seeds beside the chocolate.
+LTX draws sharper outlines, but their positions differ from the reference. **Both models generate plausible
+detail. Neither can establish what the original pixels were.**
 
-## Requirements
+| Mac model | Best for | First download¹ | Time for this 8-second clip |
+| --- | --- | ---: | ---: |
+| **kiyo-v4** (default) | Fast previews and longer videos | ≈321 MB | 20 s |
+| **kiyo-ltx-v1.2** | More detail in large regions | ≈16.5 GB | 8 min 22 s |
 
-- An NVIDIA GTX 16-series / RTX 20-series or newer GPU (compute capability 7.5+) and driver 580 or newer, an AMD
-  Radeon RX 7900 / 7800 / 7700 or RX 9070 / 9060 on Windows or Linux (and the graphics of recent Ryzen processors on Windows) ([alpha](docs/windows.md#amd-gpus-alpha)),
-  or an Apple Silicon Mac ([experimental](#mac-apple-silicon-experimental))
-- With pip: Python 3.10+ and `ffmpeg` on the `PATH` (the Windows app includes both)
+¹ Model files only, with an empty cache. Allow extra space for the Python environment and output videos.
+
+These times come from the desktop queue on a Mac mini M4 with 24 GB of unified memory.
+The [sample video](docs/media/strawberry.mp4) has three panels, 2304 × 768 pixels in total, at 24 fps.
+Only the middle panel contains the mosaic. The GIF uses the same crop from 2.5 to 5.5 seconds in both outputs.
+The right panel in the sample is an older demonstration using kiyo-ltx-v1.
+Both runs used detector v2 and normal sensitivity. LTX used strength 1.0 and a 9% minimum area size.
+Processing time varies with the size and number of regions.
 
 ## Install
 
-### Windows
-
-Download the installer, [kukkiri-setup.exe](https://huggingface.co/treehog/kukkiri/resolve/main/windows/kukkiri-setup.exe)
-(about 3 GB), and follow the [Windows guide](docs/windows.md), which walks through installing and using the app with
-screenshots. For an AMD GPU, download [kukkiri-setup-amd.exe](https://huggingface.co/treehog/kukkiri/resolve/main/windows/kukkiri-setup-amd.exe) instead
-([alpha](docs/windows.md#amd-gpus-alpha)).
-
-On Windows, use the installer rather than pip: a working pip setup needs NVIDIA's package index
-(`--extra-index-url https://pypi.nvidia.com`), PyTorch's CUDA 13 builds, ffmpeg on the `PATH` and the CUDA 12 runtime
-next to PyNvVideoCodec, all of which the installer brings with it. A plain `pip install` can pick a CPU-only PyTorch
-or versions that do not work together.
-
-### Linux
-
-```
-git clone https://github.com/treehog2/kukkiri && cd kukkiri
-./install.sh            # add --gui for the desktop app
-```
-
-Or with Docker (NVIDIA Container Toolkit, driver 580 or newer):
-
-```
-docker run --rm --gpus all -v "$PWD:/data" -v "$PWD/weights:/weights" -e KUKKIRI_LOG_DIR=/data/logs \
-    ghcr.io/treehog2/kukkiri restore /data/input.mp4 -o /data/restored.mp4 --weights /weights
-```
-
-Details, the desktop app, several GPUs and memory settings: [Linux guide](docs/linux.md).
-
 ### Mac (Apple Silicon, experimental)
 
-```
-brew install ffmpeg
-git clone https://github.com/treehog2/kukkiri && cd kukkiri
-python3 -m venv .venv && source .venv/bin/activate    # Python 3.10 or newer
-pip install .
-kukkiri restore input.mp4
-```
+1. Install [Homebrew](https://brew.sh/) if needed. In Terminal, run `brew install uv ffmpeg`.
+2. Download this repository from **Code → Download ZIP** and unzip it. If you already have a checkout, use that folder.
+3. In Finder, double-click [Kukkiri.command](Kukkiri.command). The first launch creates a Python 3.13 environment
+   in `.venv` and installs the dependencies for both models. Keep the launcher in the project folder.
+4. Choose **English** or **日本語** in the upper-right menu. The app remembers your choice.
 
-- `restore` with kiyo-v4 and `add-mosaic` work; VR needs an NVIDIA GPU. kiyo-ltx is experimental here: very slow (about 1 frame a second) and refused on Macs with less than 64 GB of memory. To set it up, in the same environment:
-
-```
-pip install ".[ltx]"
-LTX=https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip
-pip install --no-deps torchaudio==2.11.0 cloudpickle "ltx-core @ $LTX#subdirectory=packages/ltx-core" "ltx-pipelines @ $LTX#subdirectory=packages/ltx-pipelines"
-```
-- A 2-minute 720p film takes about 2 minutes on a high-end chip; smaller chips will be slower.
-- It uses about 3 GB of memory at 1080p and 9 GB at 4K; `--max-1080p` lowers that.
-
-### ComfyUI
-
-[ComfyUI-kukkiri](https://github.com/treehog2/ComfyUI-kukkiri) adds Kukkiri Mosaic Restore and Kukkiri Mosaic Add
-nodes (they run an installed kukkiri), plus a core-nodes workflow for the kiyo-ltx LoRA alone.
-
-## Models
-
-| | kiyo-v4 (default) | kiyo-ltx-v1.2 |
-|---|---|---|
-| Best for | speed | the clearest detail on larger mosaics |
-| GPU memory | 6 GB or more (videos above 1080p are restored at 1080p below 8 GB) | 8 GB or more, 6 GB on RTX 30 and newer (slower below 32 GB) |
-| First-use download | about 450 MB | about 17 GB |
-| Speed on a high-end GPU | a 2-minute 720p film in about 20 seconds | a 10-second 1080p clip in about 45 seconds, including loading the model |
-
-Smaller GPUs are slower. The weights are downloaded on first use ([where they go](docs/weights.md)), and the first run
-on a machine takes a few extra minutes to prepare the GPU. kiyo-ltx sends small mosaics to kiyo and the larger ones to
-Lightricks' LTX-2.5 video model, fine-tuned to restore mosaics; its memory modes, system memory needs and licence are
-in [docs/kiyo-ltx.md](docs/kiyo-ltx.md). The earlier `kiyo-ltx-v1.1` and `kiyo-ltx-v1` are still available.
+The first restore with each model downloads missing files from [Hugging Face](https://huggingface.co/treehog/kukkiri).
+By default they go in `~/.cache/kukkiri/weights/`. Use **Advanced → Weights folder** to choose a different location.
+For LTX, use a fast local SSD. It reads the INT8 weights in blocks as it processes the video.
+See [LTX on Apple Silicon](docs/kiyo-ltx.md#apple-silicon) for memory use and [model files](docs/weights.md) for manual setup.
 
 ## Usage
 
-```
-kukkiri restore input.mp4 -o restored.mp4
-kukkiri restore input.mp4 --model kiyo-ltx-v1.2
-kukkiri restore movies/ extra.mkv -o restored/                       # several files and folders, one after another
-kukkiri restore input.mp4 -o section.mp4 --start 37:45 --duration 30   # only part (mp4: from the keyframe before)
-```
+1. Click **Add videos**, drop files into the queue or use **Add folder**. Try the bundled `docs/media/strawberry.mp4` first.
+2. Click the blue **Advanced** button below the queue. Choose **Model** and optionally **Output folder**.
+   Click **Hide settings** to collapse the panel. The model selection stays saved.
+3. For a short test, click the scissors in a row and set the start time and duration. For a 4K input,
+   **Limit to 1080p** reduces memory use and output resolution.
+4. Click **Start** and confirm any download. Once **Watch** becomes available, you can preview the video
+   while processing continues. Double-click a completed row to open the result.
+   By default, the app saves a new file beside the input, such as `strawberry.kukkiri-kiyo-v4.mp4`.
 
-Without `-o` the result goes next to the input as `<name>.kukkiri-<model>.mp4`. Before restoring, kukkiri samples the
-file and skips it when there is nothing to restore (already uncensored or already processed). In a batch, a file that
-is declined or fails is reported and the rest go on; earlier kukkiri outputs in those folders are left out. Inputs the
-GPU decoder cannot read directly (AVI, WMV, MPEG-TS, ...) are converted to MP4 first.
+<p align="center">
+  <a href="githubreadme/kukkiri-mac-queue-ja.png"><img src="githubreadme/kukkiri-mac-queue-ja.png" width="480" alt="Japanese Mac interface showing both completed strawberry jobs, their elapsed times and the blue settings button below the queue."></a>
+</p>
 
-Subtitles are kept. Image subtitles (e.g. Blu-ray) need an `.mkv` output: `-o restored.mkv`.
+*The blue 詳細設定 button is Advanced. The rightmost column shows elapsed time for completed jobs.*
 
-The output can be played while it is written (`<name>.part`, renamed when done; in the app, **Watch** opens it in VLC,
-except with kiyo-ltx on smaller GPUs, where it restores in passes and writes the video only in the last one; see [kiyo-ltx](docs/kiyo-ltx.md)). On an NVIDIA GPU, a video of 15
-minutes or more is restored in parts, kept in a `<output>.kukkiri-job` folder until it is done: if the restore is
-interrupted, run the same command again and it carries on from the last finished part. The folder needs up to about
-twice the output's size on the output's disk. On those smaller GPUs kiyo-ltx needs temporary files: about 22 GB per hour of
-video (`KUKKIRI_SPLIT=1`: about half, in parts, slower). Temporary files go to the system's temporary folder, usually on C: on Windows; set the environment variable `KUKKIRI_TEMP` to a folder on another drive to put them there.
+### Command line
 
-| Option | |
-|---|---|
-| `--model` | `kiyo-v4` (default), `kiyo-ltx-v1.2`, `kiyo-ltx-v1.1`, `kiyo-ltx-v1` or `kiyo-v3`; or the folder of a [custom model](docs/weights.md#custom-models): a detector and / or a kiyo-ltx LoRA of your own (**+ Custom…** in the app's model list) |
-| `--sensitivity high` / `low` | `high` also finds faint or small mosaics (and may touch things that are not mosaics), `low` makes fewer false finds |
-| `--max-1080p` | restore sources above 1080p (4K) at 1080p: faster, smaller files |
-| `--ltx-strength 0.7` | kiyo-ltx: how strongly its restoration training applies (default 1.0; 0.7 to 1.2 recommended). Lower invents less detail but restores less firmly |
-| `--keep-fps` | kiyo-ltx: keep sources above 30 fps at their full rate (about twice as slow; by default 59.94 becomes 29.97) |
-| `--full-frame` | kiyo-ltx: redraw the whole picture, for mosaics that are not found otherwise (see Limitations) |
-| `--vr sbs` | side-by-side 180° VR video ([details](docs/vr.md)) |
-| `--patch` | also write a small patch file; `kukkiri apply`, or the small kukkiri-apply program on Windows, rebuilds the restored video from it and the original, no GPU needed (alpha, [details](docs/patches.md)) |
-| `--codec hevc` | HEVC output: about a third smaller at the same quality (`h264`, the default, plays everywhere) |
-| `--quality smaller` / `higher` | Output size and quality: `same` (the default) is about the source's bitrate, `smaller` about 0.7x (a little softer), `higher` about 1.5x |
-| `--gpu 1` | restore on another NVIDIA GPU (numbered as `nvidia-smi` lists them) |
-| `--gpus 0,1` / `all` | split each video across several NVIDIA GPUs |
-| `--restart` | start an interrupted restore over instead of resuming it |
-| `--previews` | also write up to three watermarked before/after clips |
-| `--skip-check` | restore even if the input looks uncensored |
-| `kukkiri check` | test the GPU, driver, disk, model files and ffmpeg |
+After the first launch, open Terminal in the project folder. To try the bundled example, run the first command.
+Replace `input.mp4` or `movies/` with your own path in the other examples.
 
-## Add mosaics
-
-```
-kukkiri add-mosaic input.mp4
+```sh
+.venv/bin/kukkiri restore docs/media/strawberry.mp4 --model kiyo-v4 -o strawberry-v4.mp4
+.venv/bin/kukkiri restore input.mp4 --model kiyo-ltx-v1.2 --max-1080p
+.venv/bin/kukkiri restore input.mp4 -o section.mp4 --start 37:45 --duration 30
+.venv/bin/kukkiri restore movies/ -o restored/
 ```
 
-Adds a block mosaic (blocks of about a 36th of the frame height, on a grid fixed to the frame) over the areas
-that are normally censored, written next to the input as `<name>.kukkiri-mosaic.mp4` (or to `-o`). `--block` sets the
-block size in pixels; `--sensitivity high` misses fewer. Subtitles are kept. It needs only the kiyo-v4 weights. It is best effort: a frame
-the detector misses for longer than a few frames stays uncensored, so check the result before relying on it.
+The CLI defaults to `kiyo-v4` independently of the app's saved selection. A folder search includes subfolders
+and skips previous Kukkiri outputs. A failed or skipped file does not stop the rest of the batch.
 
-## Limitations
+Full-video exports keep compatible subtitle tracks. Use `-o restored.mkv` for image subtitles.
+Section exports omit subtitles and may start at the preceding MP4 keyframe.
 
-- Pixelated faces are recognised and left as they are; kukkiri never restores them.
-- Content another tool has already "decensored" into smooth shapes cannot be recovered; the input check declines it.
-- The restored detail is generated, not recovered.
-- `--full-frame` is slow and needs a 16 GB GPU for 1080p, so leave it off for ordinary censored video. It also redraws
-  faces and areas without a mosaic: do not use it to try to identify real people. A 5-second clip takes about 40
-  seconds on a high-end GPU.
+### Settings
 
-How kukkiri works: [docs/how-it-works.md](docs/how-it-works.md).
+| Option | Effect |
+| --- | --- |
+| `--sensitivity high` or `low` | High finds more small or faint mosaics. Low reduces false detections. |
+| `--ltx-strength 0.7` | Reduce invented detail if an LTX result looks unnatural. Default 1.0, recommended range 0.7–1.2. |
+| `--ltx-min-size 9` | Regions smaller than 9% of the frame height go to kiyo-v4. Lower the threshold to send more regions to LTX, which takes longer. |
+| `--keep-fps` | Preserve high frame rates in LTX. By default, 59.94 fps becomes 29.97 fps. |
+| `--codec hevc` | Use HEVC for smaller files. H.264 is the default for wider compatibility. |
+| `--quality smaller` or `higher` | Adjust the output bitrate. The default `same` targets the source bitrate. |
+| `--previews` | Save up to three short, watermarked before-and-after clips. |
+| `--patch` | Save the changed regions for [rebuilding with the original](docs/patches.md). This experimental option requires a full video at its original size. |
+| `--skip-check` | Process a video even if the initial scan finds nothing to restore. |
 
-## Help
+Earlier models `kiyo-v3`, `kiyo-ltx-v1` and `kiyo-ltx-v1.1` remain available via `--model`.
+You can also choose a [custom detector or LoRA](docs/weights.md#custom-models).
 
-- **Restored areas look odd or misshapen (kiyo-ltx):** lower the kiyo-ltx strength, for example to 0.7 (Advanced in the
-  app, `--ltx-strength 0.7` on the command line). Lower values invent less detail but restore less firmly.
-- **Some mosaic is left, often faint or in dark scenes:** set the detection sensitivity to High (Advanced, or
-  `--sensitivity high`).
-- **The models do not download (no access to huggingface.co):** set a mirror, e.g. `HF_ENDPOINT=https://hf-mirror.com`
-  (Windows: `setx HF_ENDPOINT https://hf-mirror.com`, then restart kukkiri), or download the model's folder from
-  [Hugging Face](https://huggingface.co/treehog/kukkiri/tree/main) by hand into one folder and use it as the Weights
-  folder (`--weights`).
-- **Windows, "ran out of system memory" with kiyo-ltx:** close other programs and let Windows manage the page file
-  size.
+### Add mosaics
 
-Questions and results: [Discussions](https://github.com/treehog2/kukkiri/discussions). Bugs:
-[Issues](https://github.com/treehog2/kukkiri/issues); please include the log (the app's **Save log**, or the run's log
-file). Every run keeps one in `%LOCALAPPDATA%\kukkiri\logs` (Windows) or `~/.cache/kukkiri/logs` (the last 30). It lists
-your GPU, RAM and versions. kukkiri replaces your user folder, video names and their folders in it, but please read
-the log before posting it and remove anything you would rather keep private.
+```sh
+.venv/bin/kukkiri add-mosaic input.mp4
+```
 
-## License
+This writes `input.kukkiri-mosaic.mp4` using the kiyo-v4 detector. Set the block size in pixels with
+`--block`. Review the entire output before sharing it. The detector can miss frames.
 
-Copyright (c) 2026 kukkiri authors. The code is licensed under the GNU General Public License v3.0 only
-(`LICENSE`); the vendored BasicVSR++ code keeps its Apache-2.0 license (`licenses/APACHE-2.0.txt`). Third-party
-components and their licenses are listed in `NOTICE.md`. The model weights are released under the same license.
-`LICENSE-EXCEPTION.md` grants an additional permission to combine kukkiri with NVIDIA's CUDA, TensorRT and Video
-Codec SDK libraries. The kiyo-ltx weights are not GPL: they are a derivative of Lightricks' LTX-2.x, under the LTX-2.x
-Community License ([details](docs/kiyo-ltx.md#licence)). The kukkiri name and logo are not covered by the license;
-see `CONTRIBUTING.md`.
+## Troubleshooting
 
-## Acknowledgements
+- **Setup fails.** Check that `uv`, `ffmpeg` and `ffprobe` are installed. If Finder cannot launch the script,
+  run `zsh Kukkiri.command` from the project folder.
+- **LTX is slow or runs out of memory.** Run **System check**, close memory-intensive apps and try a short
+  section at 1080p. The log shows block progress before the first frames appear. On Macs below 24 GB use kiyo-v4.
+- **Downloads fail.** Check free disk space and access to Hugging Face. You can specify a local folder with
+  `--weights` or configure a mirror with `HF_ENDPOINT`.
+- **Video is skipped.** The scan looks for videos without mosaics or already processed by a restoration tool.
+  Smoothing from an earlier pass cannot be undone. Normal restoration leaves detected pixelated faces alone.
 
-- [Lada](https://github.com/ladaapp/lada), for showing what open mosaic restoration can do
-- [BasicVSR++](https://arxiv.org/abs/2104.13371) (Chan et al., CVPR 2022), via OpenMMLab's
-  [MMagic](https://github.com/open-mmlab/mmagic): the restoration network
-- Roboflow's [RF-DETR](https://github.com/roboflow/rf-detr): the detector
-- Lightricks' [LTX-2](https://github.com/Lightricks/LTX-2): the video diffusion model behind kiyo-ltx
-- Special thanks to testers: secretsecret
+To check the GPU and model files from Terminal, run `.venv/bin/kukkiri check --model kiyo-ltx-v1.2`.
+Use **Save log** or look in `~/.cache/kukkiri/logs/`. Review logs for private information before sharing them.
+For the underlying project, see [upstream discussions](https://github.com/treehog2/kukkiri/discussions)
+and [issues](https://github.com/treehog2/kukkiri/issues).
+
+## Other platforms and integrations
+
+The [Windows installers](docs/windows.md#install), [Linux setup](docs/linux.md#install),
+[Docker image](docs/linux.md#docker) and [ComfyUI nodes](https://github.com/treehog2/ComfyUI-kukkiri)
+belong to the upstream project. See the [Windows AMD guide](docs/windows.md#amd-gpus-alpha)
+and [Linux GPU guide](docs/linux.md#several-gpus) for platform-specific options.
+[VR](docs/vr.md) and [full-frame restoration](docs/kiyo-ltx.md#full-frame) are unavailable on Mac.
+
+## License and credits
+
+Copyright © 2026 kukkiri authors. The code and kiyo weights use [GPL-3.0-only](LICENSE) with an
+[additional permission for NVIDIA libraries](LICENSE-EXCEPTION.md). The vendored BasicVSR++ code retains
+[Apache-2.0](licenses/APACHE-2.0.txt). See [third-party notices](NOTICE.md) and the
+[name and logo policy](CONTRIBUTING.md#the-kukkiri-name-and-logo).
+
+The kiyo-ltx weights use the [LTX-2.x Community License](docs/kiyo-ltx.md#licence).
+Check its use restrictions and disclosure requirements before publishing generated results.
+
+[How it works](docs/how-it-works.md) covers [RF-DETR](https://github.com/roboflow/rf-detr),
+[BasicVSR++](https://arxiv.org/abs/2104.13371) via [MMagic](https://github.com/open-mmlab/mmagic)
+and [LTX-2](https://github.com/Lightricks/LTX-2). Thanks to the upstream developers,
+[Lada](https://github.com/ladaapp/lada) and tester secretsecret.

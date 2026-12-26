@@ -6,7 +6,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtCore = pytest.importorskip("PySide6.QtCore")
 
-from kukkiri import gui
+gui = pytest.importorskip("kukkiri.gui")
 
 
 @pytest.fixture
@@ -25,6 +25,33 @@ def window(tmp_path, monkeypatch):
 
 def test_every_profile_key_has_a_widget(window):
     assert set(window._profile_widgets()) == set(gui.PROFILE_KEYS)
+
+
+def test_mac_ltx_selection_and_strength_reach_the_worker(window, monkeypatch, tmp_path):
+    monkeypatch.setattr(gui, "MAC", True)
+    worker = []
+    monkeypatch.setattr(gui.QProcess, "start", lambda proc, python, args: worker.extend(args))
+    assert window._model() == "kiyo-v4"
+    window.model.setCurrentIndex(window.model.findData("kiyo-ltx-v1.2"))
+    window._retranslate()
+    assert "24 GB+" in window.model.currentText()
+    assert window.ltx_strength.isEnabled() and window.ltx_min_size.isEnabled()
+    window.ltx_strength.setValue(0.85)
+    window.ltx_min_size.setValue(7)
+    video = tmp_path / "in.mp4"
+    video.touch()
+    window.add_files([str(video)], check=False)
+    window._next()
+    output = b"remaster:  44.3%, 4.8 min left, 0.40 fps\nhealth: kiyo-ltx block 8 of 48\n"
+    monkeypatch.setattr(gui.QProcess, "readAllStandardOutput", lambda self: output)
+    window._read()
+    assert window.jobs[0].status == "Restoring with LTX"
+    assert window.table.item(0, gui._SPEED).text() == "0.40 fps"
+    window.proc = None
+    assert worker[worker.index("--model") + 1] == "kiyo-ltx-v1.2"
+    assert worker[worker.index("--ltx-strength") + 1] == "0.85"
+    assert worker[worker.index("--ltx-min-size") + 1] == "7"
+    assert "--vr" not in worker
 
 
 def test_a_saved_profile_brings_its_settings_back(window, monkeypatch):

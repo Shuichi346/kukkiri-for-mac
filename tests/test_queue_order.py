@@ -7,7 +7,7 @@ gui = pytest.importorskip("kukkiri.gui")
 
 @pytest.fixture
 def win(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("KUKKIRI_PORTABLE", str(tmp_path))
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
@@ -50,7 +50,7 @@ def test_the_list_is_back_after_a_restart(win, tmp_path):
     win.set_section(1, "1:00", "30")
     win.jobs[0].output = tmp_path / "a restored.mp4"
     win.jobs[0].output.write_bytes(b"")
-    win._set(0, "Done", 100, "took 0:01:00")
+    win._set(0, "Done", 100, "0:01:00")
     win._set(1, "Stopped", 0)
     (tmp_path / "a.mp4").unlink()
     (tmp_path / "c.mp4").unlink()
@@ -58,7 +58,7 @@ def test_the_list_is_back_after_a_restart(win, tmp_path):
     again.load_queue()
     assert [(j.src.stem, j.status) for j in again.jobs] == [("a", "Done"), ("b", "Stopped")]
     assert (again.jobs[1].start, again.jobs[1].duration) == ("1:00", "30")
-    assert again.table.item(0, gui._ETA).text() == "took 0:01:00"
+    assert again.table.item(0, gui._ETA).text() == gui.tr("took {time}", time="0:01:00")
     again._remove_finished()
     assert [j.src.stem for j in again.jobs] == ["b"]
     again.close()
@@ -71,13 +71,13 @@ def test_a_relative_path_is_saved_whole(win, tmp_path, monkeypatch):
 
 
 def test_the_list_is_saved_when_a_status_changes_with_its_time(win, monkeypatch):
-    win._set(0, "Restoring", 10, "5 min")
+    win._set(0, "Restoring", 10, "5")
     saves = []
     monkeypatch.setattr(win, "_save_queue", lambda save=win._save_queue: (saves.append(1), save()))
-    win._set(0, "Restoring", 11, "4 min")
+    win._set(0, "Restoring", 11, "4")
     assert not saves
-    win._set(0, "Done", 100, "took 0:01:00")
-    assert saves and gui.json.loads(win.settings.value("queue"))[0]["eta"] == "took 0:01:00"
+    win._set(0, "Done", 100, "0:01:00")
+    assert saves and gui.json.loads(win.settings.value("queue"))[0]["eta"] == "0:01:00"
 
 
 @pytest.mark.parametrize("kept", [True, False])

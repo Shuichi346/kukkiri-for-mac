@@ -510,8 +510,9 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
     def watchdog() -> None:
         from kukkiri import health
 
-        last, since = -1, _time.time()
+        last, since = nxt, _time.time()
         tick = since
+        health.set_progress("restoring frame", nxt, len(frames))
         health.start_heartbeat()
         while not stop_watch.wait(5):
             if err:
@@ -520,10 +521,10 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
             if now - tick > 60:
                 since += now - tick
             tick = now
-            health.set_progress("restoring frame", nxt, len(frames))
             if nxt != last:
+                health.set_progress("restoring frame", nxt, len(frames))
                 last, since = nxt, _time.time()
-            elif _time.time() - since > stall_s:
+            elif now - max(since, health.last_progress_time()) > stall_s:
                 import faulthandler
                 import sys
 

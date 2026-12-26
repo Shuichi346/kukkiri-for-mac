@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from fractions import Fraction
 from pathlib import Path
@@ -128,7 +130,7 @@ NVDEC_MATRIX = {"smpte170m": "bt601", "bt470bg": "bt601", "fcc": "fcc", "smpte24
 
 def colour_tags(video: Path) -> list[str]:
     proc = subprocess.run([tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
-                           "stream=color_space,color_primaries,color_transfer", "-of", "json", str(video)],
+                           "stream=color_space,color_primaries,color_transfer,chroma_location", "-of", "json", str(video)],
                           capture_output=True, encoding="utf-8", errors="replace")
     try:
         st = json.loads(proc.stdout)["streams"][0]
@@ -139,6 +141,11 @@ def colour_tags(video: Path) -> list[str]:
         v = str(st.get(key) or "")
         if re.fullmatch(r"[a-z0-9-]+", v) and v not in ("unknown", "reserved"):
             out += [opt, v]
+    # VideoToolbox omits chroma siting, shifting colour edges when the original
+    # YUV planes are passed through the patch overlay and decoded again.
+    locations = ("left", "center", "topleft", "top", "bottomleft", "bottom")
+    if sys.platform == "darwin" and st.get("chroma_location") in locations:
+        out += ["-bsf:v", f"h264_metadata=chroma_sample_loc_type={locations.index(st['chroma_location'])}"]
     return out
 
 
@@ -382,7 +389,10 @@ def apply(original: Path, patch: Path, dst: Path, ffmpeg: str = "ffmpeg", subtit
             p.wait()
             for s in (p.stdin, p.stdout):
                 if s is not None and not s.closed:
-                    s.close()
+                    # Stopping the encoder can leave buffered writes in its pipe.
+                    # Do not mask cancellation or the original encoding error.
+                    with contextlib.suppress(BrokenPipeError):
+                        s.close()
         for f in errs:
             f.close()
     return n_out

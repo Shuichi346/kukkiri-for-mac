@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 import torch
 
+from kukkiri.errors import FFmpegError
 from kukkiri.video_io import iter_frames, probe
-from kukkiri.video_io_sw import FfmpegFrameStore, FfmpegVideoWriter
+from kukkiri.video_io_sw import FfmpegFrameStore, FfmpegVideoWriter, _resize_frame
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
 
@@ -35,6 +36,21 @@ def test_store_reads_every_frame_in_order(clip, stride):
         s[n]
 
 
+@pytest.mark.parametrize("size", [(65, 97), (57, 87)])
+def test_mac_downscaling_matches_area_including_halfway_values(monkeypatch, size):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    frame = np.random.default_rng(72).integers(0, 256, (130, 194, 3), dtype=np.uint8)
+    frame[:2, :2] = [[[0, 1, 254], [0, 1, 254]], [[1, 2, 255], [1, 2, 255]]]
+    x = torch.from_numpy(frame).permute(2, 0, 1)[None].float()
+    expected = torch.nn.functional.interpolate(x, size=size, mode="area").round().byte()
+    result = _resize_frame(frame, size)
+    frame.fill(0)
+    assert result.is_contiguous()
+    assert torch.equal(result, expected[0].permute(1, 2, 0))
+
+
 def test_read_and_write_keep_the_stored_colours(clip, tmp_path):
     s = FfmpegFrameStore(clip)
     raw = tmp_path / "out.h264"
@@ -55,10 +71,11 @@ def test_read_and_write_keep_the_stored_colours(clip, tmp_path):
 
 def test_a_failing_encoder_raises_instead_of_hanging(tmp_path):
     with open(tmp_path / "x", "wb") as f:
-        w = FfmpegVideoWriter(321, 241, 30.0, 14, f, ffmpeg="ffmpeg")
-        with pytest.raises(Exception):
+        # VideoToolbox accepts odd sizes. Force an invalid output format on every encoder.
+        w = FfmpegVideoWriter(320, 240, 30.0, 14, f, codec="invalid_format")
+        with pytest.raises(FFmpegError, match="ffmpeg encoder ended"):
             for _ in range(200):
-                w.write(torch.zeros(241, 321, 3, dtype=torch.uint8))
+                w.write(torch.zeros(240, 320, 3, dtype=torch.uint8))
             w.close()
 
 

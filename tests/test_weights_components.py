@@ -14,6 +14,8 @@ def _row(local: str, data: bytes) -> tuple:
 
 @pytest.fixture
 def blobs(monkeypatch):
+    # This synthetic bundle includes derived engines and their ONNX sources.
+    monkeypatch.setattr(w, "NEEDS_ONNX", True)
     blob = {
         "a-detector.safetensors": b"rootdet" * 13, "a-detector.json": b"{}" * 7, "a-restorer.safetensors": b"res" * 11,
         "a-detector-b32-fp16.onnx": b"rootonnx" * 9, "a-detector-restore.safetensors": b"r9det" * 17,
@@ -193,7 +195,9 @@ def test_every_model_with_a_restore_detector_uses_the_default_one(monkeypatch):
         w.select_detector("v7")
 
 
-def test_the_new_detector_is_fetched_once_for_every_model_and_v1_needs_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("needs_onnx", [False, True])
+def test_the_new_detector_is_fetched_once_for_every_model_and_v1_needs_nothing(tmp_path, monkeypatch, needs_onnx):
+    monkeypatch.setattr(w, "NEEDS_ONNX", needs_onnx)
     root = tmp_path / "models"
     files = {}
     for v in ("v4", "ltx-v1.2"):
@@ -206,9 +210,9 @@ def test_the_new_detector_is_fetched_once_for_every_model_and_v1_needs_nothing(t
         (root / v / "restore" / w.STAMP).write_text(w.RELEASES[v][1]["detector-restore.safetensors"][2] + "\n")
     assert w.pending_bytes("v4", root / "v4") == w.pending_bytes("ltx-v1.2", root / "ltx-v1.2") == 0
     w.select_detector("v2")
-    v2 = sum(n for _, n, _ in w.RESTORE_DETECTORS["v2"].values())
+    components = [f for f in w.RESTORE_DETECTORS["v2"].values() if needs_onnx or not f[0].endswith(".onnx")]
+    v2 = sum(n for _, n, _ in components)
     assert w.pending_bytes("v4", root / "v4") == w.pending_bytes("ltx-v1.2", root / "ltx-v1.2") == v2
-    data = {k: b"z" * 10 for k in w.RESTORE_DETECTORS["v2"]}
     monkeypatch.setitem(w.RESTORE_DETECTORS, "v2", {k: (f, 10, hashlib.sha256(b"z" * 10).hexdigest())
                                                      for k, (f, _, _) in w.RESTORE_DETECTORS["v2"].items()})
     w.select_detector("v2")
@@ -223,7 +227,8 @@ def test_the_new_detector_is_fetched_once_for_every_model_and_v1_needs_nothing(t
     monkeypatch.setattr(w.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
     monkeypatch.setattr(w, "_onnx_fits", lambda dest, version, local: True)
     w.download(root / "v4", version="v4", log=quiet)
-    assert len(fetched) == len(data) and all("/detectors/detector-v2/kiyo-detector-v2-" in u for u in fetched)
+    assert len(fetched) == len(components) and all("/detectors/detector-v2/kiyo-detector-v2-" in u for u in fetched)
+    assert any(u.endswith(".onnx") for u in fetched) is needs_onnx
     del fetched[:]
     w.download(root / "ltx-v1.2", version="ltx-v1.2", log=quiet)
     assert fetched == [] and w.missing(root / "ltx-v1.2", "ltx-v1.2") == []

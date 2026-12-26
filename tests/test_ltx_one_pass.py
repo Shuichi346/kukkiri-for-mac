@@ -3,13 +3,14 @@ import types
 
 import pytest
 
-torch = pytest.importorskip("torch")
-
 from kukkiri import remaster
+
+torch = pytest.importorskip("torch")
 
 
 @pytest.fixture
 def card(monkeypatch):
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
     for k in ("KUKKIRI_LTX_STAGED", "KUKKIRI_LTX_RESIDENT_BLOCKS", "KUKKIRI_LTX_MAP", "KUKKIRI_GPU_MEMORY_GB", "KUKKIRI_FRAME_BUDGET_GB", "KUKKIRI_PRIMARY_BATCH"):
         monkeypatch.setenv(k, "x")
         monkeypatch.delenv(k)

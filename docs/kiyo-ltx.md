@@ -9,7 +9,28 @@ available.
 kukkiri restore input.mp4 --model kiyo-ltx-v1.2
 ```
 
-## What it needs
+## Apple Silicon
+
+Follow the [Mac setup](../README.md#mac-apple-silicon-experimental). Mac inference uses PyTorch MPS and requires
+at least 24 GB of unified memory. The published INT8 weights work directly. Kukkiri reads one transformer block
+and its LoRA into shared Metal memory while processing the previous block. The encoder and decoder load separately.
+The same weights are reused for every clip, so SSD speed affects run time. Avoid other memory-intensive jobs
+while restoring large videos on a 24 GB machine.
+
+For a first run, try a short video with **kiyo-ltx-v1.2** and leave the strength at 1.0. The **minimum area size**
+controls which tracked areas use LTX. Smaller ones use kiyo-v4. Use **Limit to 1080p** (`--max-1080p`) for 4K sources
+to reduce the size of the video frame buffer. Mac supports normal video restoration only, without VR or full-frame mode.
+
+On a Mac mini M4 with 24 GB of memory, an 8-second clip from the strawberry example (768 × 768, 24 fps,
+one large mosaic throughout) took **20 seconds with kiyo-v4** and **8 minutes 11 seconds with kiyo-ltx-v1.2**,
+including startup, the initial scan and saving the video. These times depend on the number and size of the
+tracked areas. The log shows the current LTX step and block while the first frames are still being processed.
+
+On this Mac the default PyTorch Metal allocation limit is 8 GiB. Video frames and other CPU memory count
+separately. If a clip reaches the limit, LTX releases cached memory and retries once with smaller temporal
+tiles. An explicit `PYTORCH_MPS_HIGH_WATERMARK_RATIO` overrides the automatic limit.
+
+## What it needs on Windows and Linux
 
 - A GPU with at least **8 GB** of memory, or an NVIDIA RTX 30-series or newer GPU with **6 GB**. Below 32 GB it keeps part of the model in system memory and streams it to
   the GPU as needed: the same result, but slower (about 1.5x on a 24 GB card, 1.75x on 16 GB). Below

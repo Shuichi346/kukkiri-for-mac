@@ -380,6 +380,12 @@ KIYO_SMALL_GPU_GB = 20
 
 
 def _kiyo_small_gpu(cfg: RemasterConfig) -> None:
+    if device.pick() is Device.MPS:
+        # Video frames, the detector and both restorers share physical memory.
+        # Submit a full clip as soon as it is ready instead of queuing up to eight.
+        os.environ.setdefault("KUKKIRI_PRIMARY_BATCH", "1")
+        os.environ.setdefault("KUKKIRI_FRAME_BUDGET_GB", "1" if cfg.ltx else "2")
+        return
     if cfg.ltx or device.pick() is not Device.CUDA or _small_card(10.5):
         return
     import torch
@@ -424,6 +430,8 @@ def _free_previous_models() -> None:
     if torch is not None and torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch._C._host_emptyCache()
+    elif torch is not None and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 def _load_models(weights_dir: Path, cfg: RemasterConfig, threshold: float, batch: int, big: bool = False):
@@ -442,7 +450,8 @@ def _build_models(weights_dir: Path, cfg: RemasterConfig, threshold: float, batc
     from kukkiri.restorer import VideoRestorer
     from kukkiri.weights import detector_checkpoint, detector_name, own_restore_detector, restore_detector_dir, restorer_weights
 
-    compile_ok = cfg.ltx and importlib.util.find_spec("triton") is not None and os.environ.get("KUKKIRI_LTX_COMPILE", "1") != "0"
+    compile_ok = (cfg.ltx and device.pick() is not Device.MPS and importlib.util.find_spec("triton") is not None
+                  and os.environ.get("KUKKIRI_LTX_COMPILE", "1") != "0")
     if compile_ok:
         from torch._inductor.runtime.cache_dir_utils import default_cache_dir
 
@@ -519,11 +528,12 @@ def _one_opencv_thread(on: bool):
     import cv2
 
     before = cv2.getNumThreads()
-    cv2.setNumThreads(1)
+    # Zero disables parallel regions even with macOS GCD, which ignores positive limits.
+    cv2.setNumThreads(0)
     try:
         yield
     finally:
-        cv2.setNumThreads(before)
+        cv2.setNumThreads(before if before > 1 else 0)
 
 
 CUT_FLOAT_MB = 256
@@ -964,7 +974,7 @@ def _restore_once(
         JobSource,
         restore_stream,
     )
-    from kukkiri.video_io import frame_repeats, plausible_fps, probe
+    from kukkiri.video_io import frame_repeats, probe
     from kukkiri.video_io_gpu import (
         GpuVideoWriter,
         SharedFrameStore,
@@ -1007,7 +1017,7 @@ def _restore_once(
     else:
         from kukkiri import health
 
-        health.start_heartbeat()
+        health.start_heartbeat(default_s=30 if cfg.ltx and device.pick() is Device.MPS else 300)
         health.set_progress("loading models")
         _kiyo_small_gpu(cfg)
         detector, restorer = _load_models(weights_dir, cfg, threshold, batch, _above_1080p(info, cfg))
@@ -1053,7 +1063,6 @@ def _restore_once(
             raise
         logger.warning(f"{src.name}: GPU decoder cannot open the source: {' | '.join(str(e).strip().splitlines()[:3])}")
         raise SourceTruncated(0, n_frames, fps) from e
-    n_all = n_frames
     n_frames = len(frames) if frame_range else n_frames or len(frames)
     try:
         repeats = frame_repeats(src, fps, int(info.get("nb_frames") or 0), float(info.get("duration") or 0), stride)

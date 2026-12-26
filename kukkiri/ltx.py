@@ -57,6 +57,25 @@ class Int8Linear(torch.nn.Module):
         return y.reshape(*x.shape[:-1], self.out_features)
 
 
+class MpsInt8Linear(Int8Linear):
+    """Run a file-backed projection using the current block's Metal buffer."""
+
+    staged: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rows = x.reshape(-1, self.in_features).contiguous()
+        weight = self.staged if self.staged is not None else self.weight.clone().to(x.device)
+        # The MPS kernel expects scales and activations of the same dtype.
+        # Unlike dynamic int8 quantization it leaves the activations in BF16.
+        y = torch._weight_int8pack_mm(rows, weight, self.weight_scale.to(x.dtype))
+        if self.lora_a is not None:
+            a, b = self.lora_a.to(x), self.lora_b.to(x)
+            y.addmm_(rows @ a.t(), b.t(), alpha=self.lora_scale)
+        if self.bias is not None:
+            y.add_(self.bias)
+        return y.view(*x.shape[:-1], self.out_features)
+
+
 class NvFp4Linear(torch.nn.Module):
 
     MAX = 448.0 * 6.0
@@ -174,6 +193,10 @@ class _HostPark:
     def __call__(self, t: torch.Tensor) -> torch.Tensor:
         from kukkiri import health
 
+        if sys.platform == "darwin":
+            # The shared Metal buffers do not need a separate pinned host pool.
+            health.pinned["refused"] = "unified memory"
+            return t
         if not self.pin:
             return t
         if health.pinned["bytes"] + t.nbytes > _pin_budget():
@@ -210,7 +233,8 @@ class _HostPark:
 
     def release(self) -> None:
         self.reserve = None
-        torch._C._host_emptyCache()
+        if hasattr(torch._C, "_host_emptyCache"):
+            torch._C._host_emptyCache()
 
 
 def _read_to_device(path: Path, device: torch.device, on_host=lambda name: False,
@@ -307,6 +331,8 @@ class _Prefetch:
         try:
             host = [[torch.empty(cpu.shape, dtype=cpu.dtype).pin_memory() for _, cpu in parked[0]] for _ in range(cls.SLOTS)]
         except RuntimeError:
+            if device.type == "cpu":
+                return None
             try:
                 torch.zeros(1, device="cuda").add_(1)
             except RuntimeError:
@@ -406,6 +432,7 @@ def _stream_blocks(blocks: torch.nn.ModuleList, keep: int, device: torch.device)
 def _merge_adapter(state: dict, adapter: Path, extra: float, device: torch.device, unmerged: dict | None = None) -> None:
     if not Path(adapter).is_file():
         raise RuntimeError(f"the kiyo-ltx adapter is missing ({adapter}); it downloads with the model or --ltx-strength")
+    mapped = load_file(str(adapter)) if device.type == "mps" and unmerged is not None else None
     done = 0
     with open(adapter, "rb") as f:
         table, _, base = _header(f)
@@ -414,6 +441,8 @@ def _merge_adapter(state: dict, adapter: Path, extra: float, device: torch.devic
             info = table.get(key)
             if info is None:
                 raise RuntimeError(f"the kiyo-ltx adapter does not fit this model ({key} missing)")
+            if raw and mapped is not None:
+                return mapped[key]
             a, b = info["data_offsets"]
             f.seek(base + a)
             t = torch.frombuffer(bytearray(f.read(b - a)), dtype=_DTYPES[info["dtype"]]).reshape(info["shape"])
@@ -452,10 +481,43 @@ def _merge_pair(state: dict, name: str, delta: torch.Tensor, device: torch.devic
             state[key].copy_(new)
 
 
-def _dequantize(state: dict) -> None:
-    for sc in [k for k in state if k.endswith(".weight_scale")]:
-        w = sc.removesuffix("_scale")
-        state[w] = (state[w].float() * state.pop(sc)[:, None]).to(torch.bfloat16)
+def _mps_weights(path: Path, device: torch.device) -> dict[str, torch.Tensor]:
+    # safetensors maps the CPU tensors. macOS can reclaim their pages under
+    # pressure, which a second, GPU-resident copy of all 48 blocks would prevent.
+    state = load_file(str(path))
+    return {k: v if v.dtype == torch.int8 else v.clone().to(device, non_blocking=True) for k, v in state.items()}
+
+
+def _prepare_mps_blocks(blocks: torch.nn.ModuleList, path: Path, offsets: dict[str, int],
+                        adapter: Path | None = None) -> None:
+    from ltx_core.model.transformer.attention import PytorchAttention
+
+    from kukkiri.mps_ltx import Projection, stream_blocks
+
+    # Native SDPA handles the 128-wide heads on MPS. Avoid the third-party
+    # attention bridge's calibration and its extra temporary allocations.
+    attention = PytorchAttention()
+    if adapter is not None:
+        with open(adapter, "rb") as f:
+            table, _, base = _header(f)
+        offsets.update({k.removeprefix("diffusion_model."): base + v["data_offsets"][0] for k, v in table.items()})
+    groups = []
+    for i, block in enumerate(blocks):
+        group = []
+        for name, layer in block.named_modules():
+            if not isinstance(layer, MpsInt8Linear):
+                continue
+            key = f"transformer_blocks.{i}.{name}"
+            group.append(Projection(path, offsets[f"{key}.weight"], layer, "staged", layer.weight))
+            if adapter is not None and layer.lora_a is not None:
+                group.append(Projection(adapter, offsets[f"{key}.lora_A.weight"], layer, "lora_a", layer.lora_a))
+                group.append(Projection(adapter, offsets[f"{key}.lora_B.weight"], layer, "lora_b", layer.lora_b))
+        groups.append(group)
+        for module in block.modules():
+            if hasattr(module, "attention_function"):
+                module.attention_function = attention
+                module.masked_attention_function = attention
+    stream_blocks(blocks, groups)
 
 
 def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
@@ -464,16 +526,17 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
     from ltx_core.model.transformer.model import X0Model
 
     with open(path, "rb") as f:
-        meta = _header(f)[1]
+        header, meta, base = _header(f)
     with torch.device("meta"):
         model = LTXVideoOnlyModelConfigurator.from_metadata({"config": json.loads(meta["config"])})
     def on_host(name: str) -> bool:
         parts = name.removeprefix(PREFIX).split(".")
         return keep is not None and parts[0] == "transformer_blocks" and int(parts[1]) >= keep
 
-    if keep is None and not mapped and device.type in ("cuda", "mps") and sys.platform != "win32":
-        from safetensors.torch import load_file
-
+    mac = device.type == "mps"
+    if mac:
+        loaded = _mps_weights(path, device)
+    elif keep is None and not mapped and device.type == "cuda" and sys.platform != "win32":
         loaded = load_file(str(path), device=str(device))
     else:
         loaded = _read_to_device(path, device, on_host, mapped)
@@ -481,17 +544,17 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
     del loaded
     unmerged: dict = {}
     if adapter is not None:
-        _merge_adapter(state, adapter[0], adapter[1], device, unmerged if mapped else None)
+        _merge_adapter(state, adapter[0], adapter[1], device, unmerged if mapped or mac else None)
     if not mapped and _nvfp4(device):
         _to_nvfp4(state, device)
         logger.info("kiyo-ltx: 4-bit weights (NVFP4)")
-    if device.type == "mps":
-        _dequantize(state)
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in state:
             parent, _, child = name.rpartition(".")
             with torch.device("meta"):
                 layer = NvFp4Linear if f"{name}.weight_block_scale" in state else Int8Linear
+                if mac:
+                    layer = MpsInt8Linear
                 q = layer(mod.in_features, mod.out_features, mod.bias is not None)
             setattr(model.get_submodule(parent), child, q)
     model.load_state_dict(state, strict=True, assign=True)
@@ -500,6 +563,9 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
         layer.register_buffer("lora_a", a)
         layer.register_buffer("lora_b", b)
         layer.lora_scale = adapter[1]
+    if mac:
+        offsets = {name.removeprefix(PREFIX): base + info["data_offsets"][0] for name, info in header.items()}
+        _prepare_mps_blocks(model.transformer_blocks, path, offsets, adapter[0] if adapter else None)
     for t in list(model.parameters()) + list(model.buffers()):
         if t.is_meta:
             raise RuntimeError("transformer tensor missing from the weights file")
@@ -672,6 +738,8 @@ def pad_len(n: int) -> int:
 
 class LtxRestorer:
     canvas = 512
+    _mps = False
+    _mps_tile_frames = VAE_TILE_FRAMES
 
     def __init__(self, weights_dir: str | Path, device: str = "cuda", compile: bool = True,
                  resident_blocks: int | None = None, strength: float = 1.0, adapter: Path | None = None,
@@ -686,11 +754,15 @@ class LtxRestorer:
         from kukkiri import health
 
         health.pinned.update(bytes=0, refused="")
+        self.device, self.dtype = torch.device(device), torch.bfloat16
+        self._mps = self.device.type == "mps"
+        if self._mps:
+            compile, resident_blocks, map_blocks = False, None, True
+            logger.info("kiyo-ltx: Apple GPU, streamed int8 weights, BF16 inference")
         self.weights_dir, self.compiled, self.resident_blocks = weights_dir, compile, resident_blocks
         self.any_length = False
         self.strength, self.adapter, self.map_blocks, self.version = strength, adapter, map_blocks, version
-        self.low_memory = low_memory
-        self.device, self.dtype = torch.device(device), torch.bfloat16
+        self.low_memory = low_memory or self._mps
         older = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] < 8
         self.vae_dtype = torch.float16 if older else self.dtype
         self.context = load_file(str(prompt))["video_encoding"].to(self.device, self.dtype)
@@ -700,6 +772,19 @@ class LtxRestorer:
         except MemoryError as e:
             raise MemoryError("kiyo-ltx ran out of system memory: on this GPU it keeps part of the model in RAM (up to about "
                               "12 GB). Close other programs, or use kiyo-v4") from e
+        if self._mps:
+            from ltx_core.loader.simple_builder import SimpleBuilder
+            from ltx_core.model.video_vae import VAE_ENCODER_COMFY_KEYS_FILTER, VideoEncoderConfigurator
+
+            # Let the pipeline release each VAE after its phase. On unified
+            # memory, copying both VAEs back to CPU would save no physical RAM.
+            # Preserve the checkpoint's contiguous NCDHW layout for MPS Conv3d.
+            self.encoder = SimpleBuilder(VideoEncoderConfigurator, (Path(vae),), (VAE_ENCODER_COMFY_KEYS_FILTER,))
+            self.decoder = VideoDecoder(str(vae), self.vae_dtype, self.device, memory_efficient=False)
+            self.decoder_on_gpu = contextlib.nullcontext()
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+            return
         self.encoder = ImageConditioner(str(vae), self.vae_dtype, self.device)._encoder_builder.build(
             device=self.device, dtype=self.vae_dtype
         ).eval()
@@ -793,10 +878,17 @@ class LtxRestorer:
             try:
                 with gpu_lock():
                     return self._restore_canvas(crops, lead)
-            except torch.OutOfMemoryError:
-                pass
+            except RuntimeError as exc:
+                mps_oom = self._mps and "mps backend out of memory" in str(exc).lower()
+                if not isinstance(exc, torch.OutOfMemoryError) and not mps_oom:
+                    raise
             gc.collect()
-            torch.cuda.empty_cache()
+            if self._mps:
+                # Keep subsequent clips on the smaller tiles as well.
+                self._mps_tile_frames = 24
+                torch.mps.empty_cache()
+            else:
+                torch.cuda.empty_cache()
             logger.warning("kiyo-ltx: a clip ran out of GPU memory; cache cleared, trying it once more")
             with gpu_lock():
                 return self._restore_canvas(crops, lead)
@@ -836,14 +928,30 @@ class LtxRestorer:
         del x
         video = video.permute(3, 0, 1, 2)[None]
         per_tile = VAE_TILE_FRAMES_WHOLE if self.low_memory and h * w > self.canvas**2 else VAE_TILE_FRAMES
+        if self._mps:
+            per_tile = self._mps_tile_frames
         tiles = _vae_tiles(self.low_memory, per_tile) if m > per_tile + 1 else None
-        with self.encoder_on_gpu:
-            ref = (self.encode(video) if tiles is None else self.encoder.tiled_encode(video, tiles)).to(self.dtype)
+
+        def condition(encoder, encode):
+            ref = (encode(video) if tiles is None else encoder.tiled_encode(video, tiles)).to(self.dtype)
             conds = [VideoConditionByReferenceLatent(ref)]
             if lead is not None:
                 y = lead if isinstance(lead, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(lead))
                 y = (y.to(self.device).flip(-1).permute(3, 0, 1, 2)[None].float() / 127.5 - 1.0).to(self.vae_dtype)
-                conds.insert(0, VideoConditionByLatentIndex(self.encode(y).to(self.dtype), LEAD_STRENGTH, 0))
+                conds.insert(0, VideoConditionByLatentIndex(encode(y).to(self.dtype), LEAD_STRENGTH, 0))
+            return conds
+
+        if self._mps:
+            from ltx_pipelines.utils.gpu_model import gpu_model
+
+            logger.info("kiyo-ltx: encoding %d frames on the Apple GPU", n)
+            health.set_progress("kiyo-ltx encoding")
+            with gpu_model(self.encoder.build(device=self.device, dtype=self.vae_dtype).eval()) as encoder:
+                conds = condition(encoder, encoder)
+            del video
+        else:
+            with self.encoder_on_gpu:
+                conds = condition(self.encoder, self.encode)
         if self.resident_blocks is not None:
             del video
             self._drain()
@@ -865,18 +973,28 @@ class LtxRestorer:
         state = _build_state(spec, tools, GaussianNoiser(generator=g), self.dtype, self.device)
         sigmas = torch.tensor(SIGMAS)
         for i in range(len(SIGMAS) - 1):
+            if self._mps:
+                logger.info("kiyo-ltx: restoring %d frames, step %d/%d", n, i + 1, len(SIGMAS) - 1)
+                health.set_progress("kiyo-ltx restoration step", i + 1, len(SIGMAS) - 1)
             res, _ = SimpleDenoiser()(self.model, state, None, sigmas.to(self.device), i, self.context, None)
             state = _step_state(state, res.denoised, EulerDiffusionStep(), sigmas, i)
         out = tools.unpatchify(tools.clear_conditioning(state)).latent
         if not torch.isfinite(out).all():
             raise RuntimeError("kiyo-ltx produced invalid values (NaN): please report this with the log")
-        if self.resident_blocks is not None:
+        if self._mps or self.resident_blocks is not None:
             del state, res, spec
-            self._drain()
-            torch.cuda.empty_cache()
+            if self._mps:
+                torch.mps.empty_cache()
+            else:
+                self._drain()
+                torch.cuda.empty_cache()
         parts = []
+        if self._mps:
+            logger.info("kiyo-ltx: decoding %d frames on the Apple GPU", n)
+            health.set_progress("kiyo-ltx decoding")
         with self.decoder_on_gpu:
-            for frames in self.decoder.decode_video(out.to(self.vae_dtype), tiles, g):
+            decode = self.decoder if self._mps else self.decoder.decode_video
+            for frames in decode(out.to(self.vae_dtype), tiles, g):
                 frames = frames[: n - sum(map(len, parts))]
                 if not torch.isfinite(frames).all():
                     raise RuntimeError("kiyo-ltx produced invalid values (NaN): please report this with the log")
@@ -884,7 +1002,10 @@ class LtxRestorer:
         out = torch.cat(parts).flip(-1)
         self._drain()
         out = out.cpu().numpy()
-        if self.resident_blocks is not None:
+        if self._mps:
+            del frames, parts
+            torch.mps.empty_cache()
+        elif self.resident_blocks is not None:
             del frames, parts
             torch.cuda.empty_cache()
         if not getattr(self, "_warming", False):

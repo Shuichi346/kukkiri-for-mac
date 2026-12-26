@@ -40,11 +40,16 @@ def infer_num_blocks(state: dict) -> int:
     return max(idx) + 1 if idx else 7
 
 
-def _load_generator(weights: Path, device: str):
+def _load_generator(weights: Path, device: str, fp16: bool = False):
     state = load_state(weights)
     net = BasicVSRPlusPlusNet(mid_channels=64, num_blocks=infer_num_blocks(state), is_low_res_input=False)
     net.load_state_dict(state, strict=True)
-    return net.eval().to(device)
+    net.eval()
+    if device.startswith("mps"):
+        # Queue the parameter copies together and avoid a full FP32 model on the GPU.
+        return net.to(device=device, dtype=torch.float16 if fp16 else torch.float32, non_blocking=True)
+    net.to(device)
+    return net.half() if fp16 else net
 
 
 class VideoRestorer:
@@ -60,9 +65,7 @@ class VideoRestorer:
     ):
         self.device = device
         self.fp16 = fp16 and device.startswith(("cuda", "mps"))
-        self.net = _load_generator(Path(weights), device)
-        if self.fp16:
-            self.net = self.net.half()
+        self.net = _load_generator(Path(weights), device, self.fp16)
         self.compile_clip = compile_clip
         if compile_clip:
             self.net = torch.compile(self.net, mode="reduce-overhead")

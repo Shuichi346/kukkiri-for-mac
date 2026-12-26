@@ -3,10 +3,11 @@ from pathlib import Path
 
 import pytest
 
+from kukkiri import weights
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtCore = pytest.importorskip("PySide6.QtCore")
-
-from kukkiri import gui, weights
+gui = pytest.importorskip("kukkiri.gui")
 
 LTX, LTX11, V4 = "kiyo-ltx-v1", "kiyo-ltx-v1.1", "kiyo-v4"
 
@@ -118,7 +119,7 @@ def test_browsing_the_shown_old_model_folder_switches_to_the_layout(tmp_path, mo
     monkeypatch.setattr(gui.QFileDialog, "getExistingDirectory", lambda *a, **k: str(ms / "ltx-v1"))
     from PySide6.QtWidgets import QPushButton
 
-    [b for b in w.findChildren(QPushButton) if b.text() == "Browse"][0].click()
+    [b for b in w.findChildren(QPushButton) if b.text() == gui.tr("Browse")][0].click()
     assert Path(w.weights.text()) == ms
     for m in (LTX, V4):
         assert _nothing_to_download(w, m), m

@@ -3,13 +3,14 @@ import types
 
 import pytest
 
-torch = pytest.importorskip("torch")
-
 from kukkiri import cli, remaster
+
+torch = pytest.importorskip("torch")
 
 
 @pytest.mark.parametrize("gpu, ram, staged", [(22.5, 15.9, True), (22.5, 32, False), (48, 15.9, False), (11, 64, True), (12, 64, False), (22.5, None, False)])
 def test_staged_when_ram_is_short(monkeypatch, gpu, ram, staged):
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
     monkeypatch.delenv("KUKKIRI_LTX_STAGED", raising=False)
     monkeypatch.setenv("KUKKIRI_FRAME_BUDGET_GB", "1")
     monkeypatch.setattr(remaster, "_windows_ram_gb", lambda: ram)

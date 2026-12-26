@@ -15,7 +15,8 @@ dependencies = [
     "torchvision>=0.29",
     "numpy>=1.26",
     "opencv-python-headless>=4.10",
-    "rfdetr>=1.10",
+    "rfdetr>=1.10; sys_platform != 'darwin'",
+    "rfdetr==1.13.1; sys_platform == 'darwin'",
     "PyNvVideoCodec>=2.0; sys_platform != 'darwin'",
     "tensorrt>=10; sys_platform != 'darwin'",
     "torch-tensorrt>=2.14; sys_platform != 'darwin'",
@@ -26,11 +27,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-gui = ["PySide6>=6.8", "nvidia-ml-py>=12", "psutil>=5"]  # nvidia-ml-py + psutil: the usage meters
+gui = [
+    "PySide6>=6.8; sys_platform != 'darwin'", "PySide6-Essentials>=6.8; sys_platform == 'darwin'",
+    "nvidia-ml-py>=12; sys_platform != 'darwin'", "psutil>=5",
+]
 ltx = [
-    "transformers==5.17.0", "accelerate==1.15.0", "einops==0.8.2", "scipy==1.18.1", "colour-science==0.4.7",
-    "av==18.1.0", "OpenImageIO==3.2.2.0", "pillow>=11", "tqdm>=4.66",
-]  # plus torchaudio with --no-deps (2.11 declares torch==2.11, imports fine on 2.14)
+    "transformers==5.17.0; sys_platform != 'darwin'", "transformers==5.14.1; sys_platform == 'darwin'",
+    "accelerate==1.15.0", "einops==0.8.2", "scipy==1.18.1", "colour-science==0.4.7",
+    "av==18.1.0; sys_platform != 'darwin'", "av==19.0.2; sys_platform == 'darwin'",
+    "OpenImageIO==3.2.2.0", "pillow>=11", "tqdm>=4.66",
+    "torch==2.15.0; sys_platform == 'darwin'", "torchvision==0.29.2; sys_platform == 'darwin'",
+    "torchaudio==2.11.0; sys_platform == 'darwin'",
+    "ltx-core @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-core ; sys_platform == 'darwin'",
+    "ltx-pipelines @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-pipelines ; sys_platform == 'darwin'",
+]
 
 [project.scripts]
 kukkiri = "kukkiri.cli:main"

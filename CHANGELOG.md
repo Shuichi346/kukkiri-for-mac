@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-26
+
+### Fixed
+
+- Fixed single-frame restoration on Apple GPUs and prevented the stall detector from timing out while LTX was still processing blocks.
+- Preserved chroma positioning when applying a patch with VideoToolbox and fixed a broken-pipe error when cancelling.
+- Fixed queue times and skip reasons that stayed in the previous language after switching languages.
+
+### Added
+
+- Added [Kukkiri.command](Kukkiri.command) to set up a local Python environment and launch the Mac app.
+- Made [kiyo-ltx-v1.2](docs/kiyo-ltx.md#apple-silicon) available in the Mac app with strength and minimum area controls. Kept kiyo-v4 as the default.
+- Added **日本語** to the desktop app's language menu. The app now uses Japanese on systems with a Japanese locale unless a language was already selected.
+
+### Changed
+
+- Lowered the experimental Apple Silicon LTX memory requirement from 64 GB to 24 GB by streaming the published INT8 weights. Added a smaller-tile retry when GPU memory runs out.
+- Accelerated kiyo-v4 detection and motion alignment with Metal and reduced temporary memory use when scaling 4K video to 1080p.
+- Made **Advanced** a blue button with a sliders icon. It switches to **Hide settings** with a close icon while the panel is open.
+
 ## 0.19.7
 
 ### New

@@ -38,6 +38,26 @@ def _lost_at_end(video: Path, lost: int, fps: float) -> bool:
     return len(times) + lost == n and len(missing) == lost and min(missing) >= n - lost - REORDERED
 
 
+def _resize_frame(frame: np.ndarray, size: tuple[int, int]) -> torch.Tensor:
+    """Downsample a decoded BGR frame, retaining PyTorch's nearest-even rounding."""
+    h, w = size
+    if sys.platform == "darwin" and frame.shape[:2] == (2 * h, 2 * w):
+        import cv2
+
+        # 4K to 1080p. Keep the four-pixel sum exact until the final conversion.
+        # Short strips avoid a full-resolution float buffer on unified memory.
+        out = np.empty((h, w, 3), dtype=np.uint8)
+        for start in range(0, h, 64):
+            end = min(start + 64, h)
+            strip = np.multiply(frame[2 * start:2 * end], 4, dtype=np.uint16)
+            sums = cv2.resize(strip, (w, end - start), interpolation=cv2.INTER_AREA)
+            cv2.convertScaleAbs(sums, dst=out[start:end], alpha=0.25)
+        return torch.from_numpy(out)
+    x = torch.from_numpy(frame)[None].permute(0, 3, 1, 2).float()
+    y = F.interpolate(x, size=size, mode="area").round_().clamp_(0, 255)
+    return y.to(torch.uint8)[0].permute(1, 2, 0).contiguous()
+
+
 class FfmpegFrameStore(SharedFrameStore):
 
     def __init__(self, video: Path, batch: int = 8, scale_to: tuple[int, int] | None = None,
@@ -115,10 +135,10 @@ class FfmpegFrameStore(SharedFrameStore):
                         self._cv.wait(timeout=0.5)
                 if self._stopped:
                     return
-                out = [torch.from_numpy(batch[k].copy()) for k in keep]
-                if self.scale_to is not None:
-                    out = [F.interpolate(t[None].permute(0, 3, 1, 2).float(), size=self.scale_to, mode="area").round().clamp(0, 255)
-                           .to(torch.uint8)[0].permute(1, 2, 0).contiguous() for t in out]
+                if self.scale_to is None:
+                    out = [torch.from_numpy(batch[k].copy()) for k in keep]
+                else:
+                    out = [_resize_frame(batch[k], self.scale_to) for k in keep]
                 with self._cv:
                     for t in out:
                         self._buf[self._head] = t

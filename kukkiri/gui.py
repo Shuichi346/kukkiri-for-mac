@@ -8,17 +8,17 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QLocale, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QLibraryInfo, QLocale, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QTranslator, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPalette, QPen, QPixmap
 from kukkiri import custom
-from kukkiri.cli import APP_DEFAULT_MODEL, LTX_MIN_SIZE_PCT, VIDEO_EXTS, _seconds, collect_videos, default_model
+from kukkiri.cli import APP_DEFAULT_MODEL as APP_DEFAULT_MODEL
+from kukkiri.cli import LTX_MIN_SIZE_PCT, MAC_LTX_MIN_GB, VIDEO_EXTS, _seconds, collect_videos, default_model
 from kukkiri.constants import DISCORD_INVITES, HF_REPO, PUBLIC_REPO
-from kukkiri.i18n import LANGUAGES, set_language, system_language, tr
+from kukkiri.i18n import LANGUAGES, language, set_language, system_language, tr
 from kukkiri.mux import partial_path
 from kukkiri.split import BUSY_EXIT, job_dir
 from kukkiri.theme import THEMES
-from kukkiri.weights import MODELS as ALL_MODELS
-from kukkiri.weights import default_dir, download_size, is_ltx, missing, pending_bytes, version_of
+from kukkiri.weights import MODELS, default_dir, download_size, is_ltx, missing, pending_bytes, version_of
 
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -55,6 +55,33 @@ MAC = sys.platform == "darwin"
 WHEN_DONE = (("Do nothing", ""), ("Sleep", "sleep"), *([] if MAC else [("Shut down", "shutdown")]))
 WHEN_DONE_WAIT_S = 60
 WHEN_DONE_TIP = "What the PC does when every video in the queue is done (not when you press Stop). You get a minute to cancel."
+ADVANCED_TIP = "Choose the model, output folder and video quality"
+
+
+def _settings_icon() -> QIcon:
+    """Use sliders for the closed panel and a close mark for the open panel."""
+    theme = THEMES["dark" if QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark else "light"]
+    icon = QIcon()
+    for state, color in ((QIcon.State.Off, theme["settings_text"]), (QIcon.State.On, theme["settings_bg"])):
+        pixmap = QPixmap(32, 32)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), 3)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        if state == QIcon.State.On:
+            painter.drawLine(7, 7, 25, 25)
+            painter.drawLine(7, 25, 25, 7)
+        else:
+            for x, y in ((11, 9), (21, 23)):
+                painter.drawLine(3, y, x - 4, y)
+                painter.drawLine(x + 4, y, 29, y)
+                painter.drawEllipse(x - 4, y - 4, 8, 8)
+        painter.end()
+        pixmap.setDevicePixelRatio(2)
+        icon.addPixmap(pixmap, QIcon.Mode.Normal, state)
+    return icon
 
 
 def _power_icon(color: QColor, moon: bool = False, size: int = 16) -> QIcon:
@@ -119,9 +146,7 @@ def _patch_fits(args: list[str]) -> bool:
     return not PATCH_REFUSES & set(args)
 
 
-MODELS = [m for m in ALL_MODELS if not (MAC and is_ltx(version_of(m)))]
-
-_PROGRESS_RE = re.compile(r"^(\w+):\s+([\d.]+)%(?:, ([\d.]+) min left)?(?:, (\d+) fps)?")
+_PROGRESS_RE = re.compile(r"^(\w+):\s+([\d.]+)%(?:, ([\d.]+) min left)?(?:, (\d+(?:\.\d+)?) fps)?")
 _LOG_NOISE_RE = re.compile(
     r"INVALID INDEX|Unable to load package|^nanobind:|^- (leaked|\.\.\. skipped)"
     r"|rf-detr - (Using a different number of positional encodings|Using patch size|Checkpoint has \d+ classes)"
@@ -156,7 +181,13 @@ QPushButton#primary {{ background: {accent}; border-color: {accent}; color: #fff
 QPushButton#primary:hover {{ border-color: {text}; }}
 QPushButton#primary:disabled {{ background: {rule}; border-color: {rule}; color: {muted}; }}
 QPushButton:flat {{ background: transparent; border: none; color: {muted}; }}
-QPushButton:flat:checked {{ color: {accent}; }}
+QPushButton[compact="true"] {{ padding: 6px 10px; }}
+QPushButton#advanced {{ background: {settings_bg}; color: {settings_text}; border: 1px solid {settings_edge};
+    min-width: 120px; padding: 7px 9px; font-size: 11.5pt; font-weight: 700; }}
+QPushButton#advanced:hover {{ background: {settings_hover}; }}
+QPushButton#advanced:checked {{ background: {settings_text}; color: {settings_bg}; border-color: {settings_text}; }}
+QPushButton#advanced:checked:hover {{ background: {settings_edge}; }}
+QPushButton#advanced:focus, QPushButton#advanced:pressed {{ border: 2px solid {text}; padding: 6px 8px; }}
 QTableWidget {{ gridline-color: {rule}; }}
 QTableWidget::item {{ padding: 4px; }}
 QTableWidget::item:selected {{ background: {code}; color: {text}; }}
@@ -172,7 +203,7 @@ QToolButton#whenDone {{ background: {card}; border: 1px solid {rule}; border-rad
 QToolButton#whenDone:hover {{ border-color: {muted}; }}
 QToolButton#whenDone[armed="true"] {{ border-color: {accent}; color: {accent}; font-weight: 600; }}
 QToolButton#whenDone::menu-indicator {{ image: none; width: 0; }}
-QToolButton#watch, QToolButton#remove {{ background: {card}; border: 1px solid {rule}; border-radius: 8px; padding: 6px 16px; padding-right: 30px; font-weight: 600; }}
+QToolButton#watch, QToolButton#remove {{ background: {card}; border: 1px solid {rule}; border-radius: 8px; padding: 6px 10px; padding-right: 26px; font-weight: 600; }}
 QToolButton#watch:hover, QToolButton#remove:hover {{ border-color: {muted}; }}
 QToolButton#watch:pressed, QToolButton#remove:pressed {{ background: {code}; }}
 QToolButton#watch:disabled, QToolButton#remove:disabled {{ color: {muted}; }}
@@ -187,6 +218,23 @@ QStatusBar {{ color: {muted}; }}
 QStatusBar::item {{ border: none; }}
 QMessageBox, QDialog {{ background: {bg}; }}
 """
+
+
+def _set_ui_language(code: str) -> None:
+    set_language(code)
+    # Qt's standard dialog translations apply to the whole application.
+    app = QApplication.instance()
+    translator = app.findChild(QTranslator, "kukkiri_ja")
+    if code == "ja" and translator is None:
+        translator = QTranslator(app)
+        translator.setObjectName("kukkiri_ja")
+        directory = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        if translator.load("qtbase_ja", directory):
+            app.installTranslator(translator)
+    elif code != "ja" and translator is not None:
+        app.removeTranslator(translator)
+        translator.setObjectName("")
+        translator.deleteLater()
 
 
 def apply_theme(app: QApplication) -> None:
@@ -212,6 +260,20 @@ class Job:
     status: str = "Waiting"
     status_args: dict | None = None
     output: Path | None = None
+    eta: str = ""
+
+    def status_text(self) -> str:
+        args = self.status_args or {}
+        if "reason" in args:
+            return tr(self.status, reason=tr(args["reason"]))
+        return tr(self.status, **args)
+
+    def time_text(self) -> str:
+        if not self.eta:
+            return ""
+        if self.status == "Done":
+            return tr("took {time}", time=self.eta)
+        return tr("{n} min", n=self.eta)
 
 
 QUEUE_KEPT = 200
@@ -632,7 +694,7 @@ class MainWindow(QMainWindow):
 
         ini = portable.settings_file()
         self.settings = QSettings(str(ini), QSettings.Format.IniFormat) if ini else QSettings("kukkiri", "kukkiri")
-        set_language(self.settings.value("language", "") or system_language(QLocale.system().name()))
+        _set_ui_language(self.settings.value("language", "") or system_language(QLocale.system().name()))
         self.jobs: list[Job] = []
         self.proc: QProcess | None = None
         self.current: int | None = None
@@ -644,10 +706,10 @@ class MainWindow(QMainWindow):
         self._status_key = self._hint
 
         self.language = QComboBox()
+        self._t(self.language.setToolTip, "Language")
         for code, name in LANGUAGES.items():
             self.language.addItem(name, code)
-        self.language.setCurrentIndex(self.language.findData(self.settings.value("language", "")
-                                                             or system_language(QLocale.system().name())))
+        self.language.setCurrentIndex(self.language.findData(language()))
         self.language.currentIndexChanged.connect(self._language_changed)
         self.check_btn = QPushButton()
         self.check_btn.setFlat(True)
@@ -828,7 +890,7 @@ class MainWindow(QMainWindow):
         for key, field in (("Settings profile", profile_row), ("Model", model_row), ("Weights folder", self._weights_row()),
                            ("Output folder", self._with_browse(self.outdir, "outdir")),
                            ("Detection sensitivity", self.sensitivity), *([] if MAC else [("VR video", self.vr)]),
-                           *([] if MAC else [("kiyo-ltx strength", self.ltx_strength), ("kiyo-ltx minimum area size", self.ltx_min_size)]),
+                           ("kiyo-ltx strength", self.ltx_strength), ("kiyo-ltx minimum area size", self.ltx_min_size),
                            ("Video format", self.codec), ("Output quality", self.quality), *([("GPU", self.gpu)] if len(self.gpus) > 1 else []),
                            ("", self.max_1080p),
                            ("", self.skip_check),
@@ -878,11 +940,14 @@ class MainWindow(QMainWindow):
         self.up_btn.clicked.connect(lambda: self._move_selected(-1))
         self.down_btn.clicked.connect(lambda: self._move_selected(1))
         self.advanced_btn = QPushButton()
-        self.advanced_btn.setFlat(True)
+        self.advanced_btn.setObjectName("advanced")
+        self.advanced_btn.setIcon(_settings_icon())
         self.advanced_btn.setCheckable(True)
+        self.advanced_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         settings_area = SettingsArea(form, self)
         settings_area.hide()
         self.advanced_btn.toggled.connect(settings_area.setVisible)
+        self.advanced_btn.toggled.connect(self._update_advanced_button)
         self.advanced_btn.setChecked(bool(self.outdir.text()))
         self.previews = QCheckBox()
         self.previews.setChecked(self.settings.value("previews", "false") == "true")
@@ -930,8 +995,12 @@ class MainWindow(QMainWindow):
         menu.setToolTipsVisible(True)
         self.watch_btn.setMenu(menu)
         buttons = QHBoxLayout()
-        for b in (self.add_btn, self.folder_btn, self.remove_btn, self.up_btn, self.down_btn, self.advanced_btn):
+        for b in (self.add_btn, self.folder_btn, self.pause_btn, self.cancel_btn):
+            b.setProperty("compact", True)
+        for b in (self.add_btn, self.folder_btn, self.remove_btn, self.up_btn, self.down_btn):
             buttons.addWidget(b)
+        buttons.addStretch(1)
+        buttons.addWidget(self.advanced_btn)
         buttons.addStretch(1)
         for b in (self.previews, self.when_done, self.watch_btn, self.run_btn, self.pause_btn, self.cancel_btn):
             buttons.addWidget(b)
@@ -961,7 +1030,6 @@ class MainWindow(QMainWindow):
         for setter, key in ((self.check_btn.setText, "System check"), (self.add_btn.setText, "Add videos"),
                             (self.folder_btn.setText, "Add folder"), (self.remove_btn.setText, "Remove"),
                             (self.up_btn.setToolTip, "Move up"), (self.down_btn.setToolTip, "Move down"),
-                            (self.advanced_btn.setText, "Advanced"),
                             (self.previews.setText, "Before/after previews"),
                             (self.run_btn.setText, "Start"), (self.cancel_btn.setText, "Stop"),
                             (lambda t: self.pause_btn.setText(tr("Resume") if self.pause_btn.isChecked() else t), "Pause"),
@@ -1086,7 +1154,6 @@ class MainWindow(QMainWindow):
         from datetime import date
 
         from kukkiri import update
-        from kukkiri.i18n import language
 
         reply.deleteLater()
         try:
@@ -1344,8 +1411,13 @@ class MainWindow(QMainWindow):
     def _language_changed(self) -> None:
         code = self.language.currentData()
         self.settings.setValue("language", code)
-        set_language(code)
+        _set_ui_language(code)
         self._retranslate()
+
+    def _update_advanced_button(self) -> None:
+        expanded = self.advanced_btn.isChecked()
+        self.advanced_btn.setText(tr("Hide settings") if expanded else tr("Advanced"))
+        self.advanced_btn.setToolTip(tr("Hide settings") if expanded else tr(ADVANCED_TIP))
 
     def _update_limits_label(self) -> None:
         boxes = [("RAM", self.ram_limit, "GB")] if MAC else [("GPU memory", self.gpu_memory, "GB"),
@@ -1357,18 +1429,21 @@ class MainWindow(QMainWindow):
         self.limits_label.setVisible(bool(on))
 
     def _retranslate(self) -> None:
+        self._update_advanced_button()
         self._update_limits_label()
         for setter, key in self._texts:
             setter(tr(key))
         self.table.setHorizontalHeaderLabels([tr(c) if c else "" for c in COLS])
         for i, m in enumerate(MODELS):
             if is_ltx(version_of(m)):
-                self.model.setItemText(i, f"{m} ({tr('best quality, needs an 8 GB GPU')})")
+                hint = f"Apple Silicon · {MAC_LTX_MIN_GB} GB+" if MAC else tr("best quality, needs an 8 GB GPU")
+                self.model.setItemText(i, f"{m} ({hint})")
         for i in range(len(MODELS), self.model.count() - 1):
             self.model.setItemText(i, self._custom_text(self.model.itemData(i)[len(CUSTOM):]))
         for row, job in enumerate(self.jobs):
             self.table.item(row, _SECTION).setText(_section_text(job))
-            self.table.item(row, _STATUS).setText(tr(job.status, **(job.status_args or {})))
+            self.table.item(row, _STATUS).setText(job.status_text())
+            self.table.item(row, _ETA).setText(job.time_text())
             self.table.cellWidget(row, _TRIM).setToolTip(tr("Restore only part of this video"))
         self.statusBar().showMessage(tr(self._status_key))
 
@@ -1399,7 +1474,7 @@ class MainWindow(QMainWindow):
         from kukkiri import __version__
 
         default = str(Path.home() / f"kukkiri-log-{datetime.now():%Y%m%d-%H%M%S}.txt")
-        path, _ = QFileDialog.getSaveFileName(self, tr("Save log"), default, "Text (*.txt)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save log"), default, tr("Text (*.txt)"))
         if not path:
             return
         head = [f"kukkiri {__version__}, model {self._model()}, {platform.platform()}, "
@@ -1543,7 +1618,7 @@ class MainWindow(QMainWindow):
             return False
 
     def _choose_weights(self, folder: Path, old: bool = False) -> None:
-        if not old and folder.name in {version_of(m) for m in ALL_MODELS}:
+        if not old and folder.name in {version_of(m) for m in MODELS}:
             self.settings.setValue("weights_root", str(folder.parent))
             self.settings.remove("weights_single")
         elif old or self._has_model_files(folder):
@@ -1767,13 +1842,13 @@ class MainWindow(QMainWindow):
             return
         drop = {id(j) for j in [j for j in self.jobs if j.status == "Done"][: max(0, len(self.jobs) - QUEUE_KEPT)]}
         rows = []
-        for row, j in enumerate(self.jobs):
+        for j in self.jobs:
             if id(j) in drop or j.status.startswith("Skipped"):
                 continue
             status = j.status if j.status in ("Waiting", "Done", "Stopped") or j.status.startswith("Failed") else "Stopped"
             rows.append({"src": str(j.src), "start": j.start, "duration": j.duration, "status": status,
                          "args": j.status_args, "output": str(j.output) if j.output else "",
-                         "eta": self.table.item(row, _ETA).text() if status == "Done" else ""})
+                         "eta": j.eta if status == "Done" else ""})
         self.settings.setValue("queue", json.dumps(rows))
 
     def load_queue(self) -> None:
@@ -1803,7 +1878,10 @@ class MainWindow(QMainWindow):
             if item.get("start") or item.get("duration"):
                 self.set_section(n, item.get("start", ""), item.get("duration", ""))
             if status != "Waiting":
-                self._set(n, status, 100 if status == "Done" else None, item.get("eta") or None, **(item.get("args") or {}))
+                # Older queues stored the elapsed time with a translated label.
+                elapsed = re.search(r"\d+:\d{2}:\d{2}", item.get("eta") or "")
+                self._set(n, status, 100 if status == "Done" else None,
+                          elapsed.group() if elapsed else None, **(item.get("args") or {}))
 
     def _remove_finished(self) -> None:
         for r in reversed(range(len(self.jobs))):
@@ -1922,11 +2000,11 @@ class MainWindow(QMainWindow):
     def _set(self, row: int, status: str | None = None, pct: float | None = None, eta: str | None = None,
              speed: str | None = None, **status_args) -> None:
         changed = False
+        job = self.jobs[row]
         if status is not None:
-            job = self.jobs[row]
             changed = (status, status_args or None) != (job.status, job.status_args)
             job.status, job.status_args = status, status_args or None
-            self.table.item(row, _STATUS).setText(tr(status, **status_args))
+            self.table.item(row, _STATUS).setText(job.status_text())
             self.table.cellWidget(row, _TRIM).setEnabled(status == "Waiting")
             dark = QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
             done = QColor(THEMES["dark" if dark else "light"]["muted"]) if status == "Done" else None
@@ -1940,7 +2018,8 @@ class MainWindow(QMainWindow):
             bar.setFormat(f"{pct:.1f}%")
             bar.setTextVisible(True)
         if eta is not None:
-            self.table.item(row, _ETA).setText(eta)
+            job.eta = eta
+            self.table.item(row, _ETA).setText(job.time_text())
         if speed is not None:
             self.table.item(row, _SPEED).setText(speed)
         if changed:
@@ -1995,9 +2074,9 @@ class MainWindow(QMainWindow):
             args.append("--skip-check")
         if self.keep_fps.isChecked():
             args.append("--keep-fps")
-        if round(self.ltx_strength.value(), 2) != 1.0 and is_ltx(version_of(model)) and not MAC:
+        if round(self.ltx_strength.value(), 2) != 1.0 and is_ltx(version_of(model)):
             args += ["--ltx-strength", f"{self.ltx_strength.value():g}"]
-        if round(self.ltx_min_size.value()) != LTX_MIN_SIZE_PCT and is_ltx(version_of(model)) and not MAC:
+        if round(self.ltx_min_size.value()) != LTX_MIN_SIZE_PCT and is_ltx(version_of(model)):
             args += ["--ltx-min-size", f"{self.ltx_min_size.value():g}"]
         if self.vr.currentData() and not MAC:
             args += ["--vr", "sbs"] + (["--vr-lens", "fisheye"] if self.vr.currentData() == "sbs-fisheye" else [])
@@ -2065,7 +2144,7 @@ class MainWindow(QMainWindow):
                 label = {"remaster": "Restoring", "remux": "Finishing", "preparing": "Preparing",
                          "download": "Downloading weights", "detect": "Finding mosaics",
                          "ltx": "Restoring with LTX", "cut": "Cutting section"}.get(stage, stage)
-                self._set(self.current, label, pct, tr("{n} min", n=f"{float(eta):.1f}") if eta else "",
+                self._set(self.current, label, pct, f"{float(eta):.1f}" if eta else "",
                           f"{fps} fps" if fps else "")
                 continue
             if f"the restored video is kept as {partial_path(self.jobs[self.current].output)}" in line:
@@ -2076,6 +2155,8 @@ class MainWindow(QMainWindow):
                 self._skip_reason = line[len("skipped:"):].strip()
             elif line.startswith("check:"):
                 self._set(self.current, "Checking")
+            elif MAC and line.startswith(("kukkiri.ltx: kiyo-ltx: encoding ", "health: kiyo-ltx ")):
+                self._set(self.current, "Restoring with LTX")
             elif line.startswith("cutting"):
                 self._set(self.current, "Cutting section")
             if not _NOISE_RE.search(line) and not _LOG_NOISE_RE.search(line):
@@ -2099,10 +2180,10 @@ class MainWindow(QMainWindow):
             _remove_partial(job.output)
         elif code == 0 or self._done:
             s = int(round(time.monotonic() - self._began))
-            self._set(row, "Done", 100, tr("took {time}", time=f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"), "")
+            self._set(row, "Done", 100, f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}", "")
         elif code == 2:
             reason = self._skip_reason.split("(")[0].strip() or "nothing to restore"
-            self._set(row, "Skipped: {reason}", 0, "", "", reason=tr(reason))
+            self._set(row, "Skipped: {reason}", 0, "", "", reason=reason)
         else:
             self._set(row, "Failed (exit {code}), see log", None, "", "", code=code)
             if code != BUSY_EXIT and not self._part_kept:
