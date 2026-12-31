@@ -82,6 +82,12 @@ def _positive(text: str) -> float:
     return v
 
 
+def _part_minutes(text: str) -> int:
+    if not text.isdecimal() or int(text) < 1:
+        raise argparse.ArgumentTypeError("choose a whole number of minutes, at least 1")
+    return int(text)
+
+
 def _windows_nvidia_adapters() -> list[tuple[str, float]] | None:
     import json
     import subprocess
@@ -341,6 +347,9 @@ def _restore(args) -> int:
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return 1
+    if getattr(args, "save_progress", False) and pick() is not Device.MPS:
+        print("error: --save-progress requires Apple Silicon", file=sys.stderr)
+        return 1
     from kukkiri.weights import default_dir, download, missing, version_of
 
     found = None
@@ -556,6 +565,7 @@ def _patch_problem(args) -> str | None:
         return None
     no = [flag for flag, on in (("--start / --duration", args.start or args.duration), ("--vr", getattr(args, "vr", None)),
                                 ("--full-frame", args.full_frame), ("--gpus", getattr(args, "gpus", None)),
+                                ("--save-progress", getattr(args, "save_progress", False)),
                                 ("--max-1080p", args.max_1080p)) if on]
     return f"--patch does not work with {', '.join(no)} yet" if no else None
 
@@ -676,7 +686,10 @@ def _restore_one(src: Path, dst: Path, args) -> int:
                 print(f"the section starts at {clock}:{at % 60:04.1f}, the keyframe before {args.start}", file=sys.stderr)
                 duration = round(duration + start - begins, 3) if duration else None
             return _run_remaster(remaster, section, dst, weights, args, original=src, section=(begins, duration))
-    if not args.skip_check and not args.full_frame:
+    from kukkiri.split import saved_progress
+
+    resuming = getattr(args, "save_progress", False) and not args.restart and saved_progress(src, dst)
+    if not args.skip_check and not args.full_frame and not resuming:
         from kukkiri.weights import detector_size, version_of
 
         scan = scan_keyframes(src, detector_checkpoint(weights), ffmpeg=args.ffmpeg, size=detector_size(version_of(args.model)))
@@ -767,8 +780,11 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
         from kukkiri.split import remaster_split
 
         _free_previous_models()
-        minutes = PASSES_PART_MIN if _ltx_in_passes(src, cfg) else SPLIT_PART_MIN
-        minutes = float(os.environ.get("KUKKIRI_SPLIT_MINUTES", minutes))
+        if getattr(args, "save_progress", False):
+            minutes = args.part_minutes
+        else:
+            minutes = PASSES_PART_MIN if _ltx_in_passes(src, cfg) else SPLIT_PART_MIN
+            minutes = float(os.environ.get("KUKKIRI_SPLIT_MINUTES", minutes))
         remaster = partial(remaster_split, gpus=gpus, part_minutes=minutes, original=original, section=section,
                            restart=getattr(args, "restart", False))
     from kukkiri.mux import partial_path
@@ -835,6 +851,7 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
     return 0
 
 
+MAC_PART_MIN = 5
 SPLIT_PART_MIN = 10
 SPLIT_FROM_MIN = 15
 PASSES_PART_MIN = 30
@@ -858,10 +875,17 @@ def _split_gpus(args, src: Path, dst: Path, cfg) -> list[int | None] | None:
         return None
     from kukkiri.device import nv_video
 
-    if os.environ.get("KUKKIRI_SPLIT") == "0" or not nv_video():
-        return None
     from kukkiri.video_io import probe
 
+    if getattr(args, "save_progress", False) and pick() is Device.MPS:
+        if job_dir(dst).exists():
+            return [None]
+        info = probe(src)
+        duration = info.get("video_duration") or info.get("duration") or 0
+        return [None] if duration > args.part_minutes * 60 else None
+
+    if os.environ.get("KUKKIRI_SPLIT") == "0" or not nv_video():
+        return None
     info = probe(src)
     passes = _ltx_in_passes(src, cfg)
     if passes and cfg.full_frame:
@@ -1190,8 +1214,12 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--gpu", type=int, help="which GPU to use, numbered as in nvidia-smi (AMD: as PyTorch lists them; default: the first)")
     r.add_argument("--gpus", help="restore each video split across these NVIDIA GPUs at once, e.g. 0,1 or all; an "
                    "interrupted run resumes when run again")
-    r.add_argument("--restart", action="store_true", help="with --gpus: start over instead of resuming an "
-                   "unfinished split restore")
+    r.add_argument("--save-progress", action="store_true", help="on Apple Silicon, keep completed video sections "
+                   "after a stop and resume when the same command is run again")
+    r.add_argument("--part-minutes", type=_part_minutes, default=MAC_PART_MIN, metavar="N",
+                   help=f"with --save-progress, save every N whole minutes of video (default: {MAC_PART_MIN})")
+    r.add_argument("--restart", action="store_true", help="discard the saved sections of an unfinished split restore "
+                   "and start over")
     r.add_argument("-v", "--verbose", action="store_true")
     m = sub.add_parser("add-mosaic", help="add mosaics: a block mosaic over the areas that are normally censored")
     m.add_argument("input", nargs="+", help="video files and/or folders (searched recursively)")
@@ -1291,6 +1319,8 @@ def main(argv: list[str] | None = None) -> None:
         from kukkiri.split import run_parts
 
         limits.apply()
+        if pick() is Device.MPS:
+            limits.limit_mps_memory(_ram_gb())
 
         logging.basicConfig(level=logging.WARNING, format="%(name)s: %(message)s")
         logging.getLogger("kukkiri.ltx").setLevel(logging.INFO)

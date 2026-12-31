@@ -968,7 +968,7 @@ def _restore_once(
 ) -> RemasterResult:
     _reset_auto_env()
     from kukkiri.mux import LiveMuxer, fragment_idr_period, output_comment
-    from kukkiri.geometry import CLIP
+    from kukkiri.geometry import CLIP, SEAM
     from kukkiri.streaming import (
         CANVAS_SIZE,
         JobSource,
@@ -1038,6 +1038,16 @@ def _restore_once(
         logger.info(f"{fps:.3f} fps source: restoring 1 frame in {stride} ({fps / stride:.3f} fps out)")
         fps, n_frames = fps / stride, -(-n_frames // stride)
     rng = {"start": frame_range[0], "end": frame_range[1]} if frame_range else {}
+    output_range = None
+    if frame_range and device.pick() is Device.MPS:
+        # Mac checkpoints can fall inside a shot. Track across both edges but
+        # encode the shared context only once, in its owning part.
+        a, b = frame_range
+        rng = {"start": max(0, a - SEAM * stride), "end": min(info["nb_frames"], b + SEAM * stride)}
+        first = (a + stride - 1) // stride
+        end = (b + stride - 1) // stride
+        lead = min(first, SEAM)
+        output_range = range(lead, lead + end - first)
     window = max(CLIP, min_length - 1) + gap + 32
     capped = None
     try:
@@ -1048,11 +1058,9 @@ def _restore_once(
                                       batch=_decode_batch(scale_to or (height, int(info.get("width") or 0)))
                                       if getattr(restorer, "make_ltx", None) is not None else 32)
         else:
-            if frame_range:
-                raise RuntimeError("a part of a split restore needs NVIDIA's video decoder")
             os.environ.setdefault("KUKKIRI_FRAME_BUDGET_GB", "2")
             frames = FfmpegFrameStore(src, scale_to=scale_to, stride=stride, budget_bytes=_frame_budget(),
-                                      min_window=window, ffmpeg=ffmpeg)
+                                      min_window=window, ffmpeg=ffmpeg, **rng)
     except Exception as e:
         if not device.nv_video():
             raise
@@ -1127,6 +1135,10 @@ def _restore_once(
 
     def sink(fi, f):
         nonlocal done
+        if output_range is not None:
+            if fi not in output_range:
+                return
+            fi -= output_range.start
         for _ in range(repeats[fi] if repeats and fi < len(repeats) else 1):
             writer.write(f)
         done += 1
@@ -1136,10 +1148,11 @@ def _restore_once(
         if now - last[0] > 2:
             last[0] = now
             publish_live()
-            if progress and n_frames:
-                eta = _eta_s(done, n_frames, now - first[0])
-                pct = span[0] + (span[1] - span[0]) * done / n_frames
-                progress(ProgressEvent(pct, "remaster", done, n_frames, eta))
+            total = len(output_range) if output_range is not None else n_frames
+            if progress and total:
+                eta = _eta_s(done, total, now - first[0])
+                pct = span[0] + (span[1] - span[0]) * done / total
+                progress(ProgressEvent(pct, "remaster", done, total, eta))
 
     patch_failed: list[str] = []
 
@@ -1291,6 +1304,16 @@ def _restore_once(
     n_frames = pstats["n_frames"]
     tracks = pstats["tracks"]
     faces = pstats.get("face_tracks") or []
+    if output_range is not None:
+        n_frames = done
+        first_kept = output_range.start
+        last_kept = first_kept + done - 1
+        touched = {i for i in touched if i in output_range}
+        tracks = [(max(s, first_kept) - first_kept, min(e, last_kept) - first_kept, area)
+                  for s, e, area in tracks if s <= last_kept and e >= first_kept]
+        faces = [(max(s, first_kept) - first_kept, min(e, last_kept) - first_kept)
+                 for s, e in faces if s <= last_kept and e >= first_kept]
+        pstats["n_tracks"] = len(tracks)
     if repeats:
         off = list(accumulate(repeats, initial=0))
         tracks = [(off[min(s, len(repeats))], off[min(e, len(repeats))], a) for s, e, a in tracks]

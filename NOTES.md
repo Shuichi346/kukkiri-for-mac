@@ -1,5 +1,25 @@
 # Notes
 
+## 2026-12-31
+
+### Apple Silicon restore checkpoints
+
+`kukkiri/split.py` schedules saves by video time so a single long shot still gets checkpoints.
+`kukkiri/video_io_sw.py` seeks by presentation timestamp and falls back to frame counting
+when the index is unreliable. `kukkiri/remaster.py` reads context on both sides of each
+boundary but writes each interval only once. Keep frame selection aligned to the global
+stride to avoid shifts when reducing the frame rate.
+
+The queue stores the original settings. The adjacent `.kukkiri-job` folder holds the
+completed sections and their records. A stop before the first save requires starting over.
+Publish the final file only after muxing audio and checking the available frame count.
+Pause alone keeps the exact position only while the process is alive.
+
+With kiyo-v4 and a three-minute test clip, the CLI resumed after termination and a forced
+exit. The GUI resumed after pausing, stopping and reopening the app with saving switched
+off. H.264 and HEVC outputs preserved all 576 frame timestamps and the AAC data.
+The 330 related tests passed, including Metal tests. A full Mac reboot was not tested.
+
 ## 2026-12-26
 
 ### Apple Silicon memory and performance

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-31
+
+### Added
+
+- Added **Advanced → Save progress for resume** on Apple Silicon. The option defaults to off. The save interval defaults to 5 minutes of source video and can be changed in 1-minute steps, starting at 1 minute.
+- Added **Resume** for interrupted jobs after reopening the app. Saved jobs retained their original settings and output folder. The log showed the last saved position.
+- Added `--save-progress` and `--part-minutes` to the Mac CLI. Repeating the command reused completed sections. Adding `--restart` discarded them and started over.
+
 ## 2026-12-26
 
 ### Fixed

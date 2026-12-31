@@ -11,3 +11,4 @@ These instructions apply to Kukkiri's Apple Silicon restoration paths.
 ```
 
 - For changes to LTX streaming or memory limits, check a real clip spanning multiple 96-frame windows. Verify frame count, audio preservation and memory pressure. See [the M4 measurements](NOTES.md#verification-and-limits).
+- For Mac resume changes, run `.venv/bin/python -m pytest -q -rs tests/test_mac_resume.py tests/test_queue_order.py tests/test_sw_video.py`. Preserve the original job settings and interval across restarts. Keep saved sections intact if the source or settings no longer match. See [restore checkpoints](NOTES.md#apple-silicon-restore-checkpoints).

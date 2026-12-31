@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from kukkiri.errors import FFmpegError, SourceTruncated
 from kukkiri.tools import tool
-from kukkiri.video_io import FROM_BGR, TO_BGR, encoder_args, frame_rate_mode, probe
+from kukkiri.video_io import FROM_BGR, TO_BGR, _packet_times, encoder_args, frame_rate_mode, probe
 from kukkiri.video_io_gpu import SharedFrameStore
 
 TAIL_S = 3.0
@@ -81,11 +81,32 @@ class FfmpegFrameStore(SharedFrameStore):
         self._done = False
         self._stopped = False
 
+    def _seek_time(self) -> float | None:
+        if not self._first:
+            return None
+        # Use the cached presentation order, including variable frame rates and
+        # non-zero stream starts. Incomplete indices need frame-count trimming.
+        try:
+            pts = _packet_times(self.video)
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            return None
+        if (self._expected and len(pts) != self._expected) or self._first >= len(pts) or pts[0] < 0:
+            return None
+        if pts[self._first] <= pts[self._first - 1]:
+            return None
+        return pts[self._first]
+
     def _batches(self):
         h, w = self._src_hw
         hw = ["-hwaccel", "videotoolbox"] if sys.platform == "darwin" else []
-        cmd = [self.ffmpeg, "-loglevel", "error", *hw, "-noautorotate", "-i", str(self.video), "-map", "0:v:0",
-               *frame_rate_mode(self.ffmpeg, "passthrough"), "-vf", TO_BGR, "-f", "rawvideo", "-"]
+        if self._end is not None and self._first >= self._end:
+            return
+        at = self._seek_time()
+        seek = ["-seek_timestamp", "1", "-ss", f"{at:.6f}"] if at is not None else []
+        trim = f"trim=start_frame={self._first}," if self._first and not seek else ""
+        limit = ["-frames:v", str(self._end - self._first)] if self._end is not None else []
+        cmd = [self.ffmpeg, "-loglevel", "error", *hw, "-noautorotate", *seek, "-i", str(self.video), "-map", "0:v:0",
+               *frame_rate_mode(self.ffmpeg, "passthrough"), "-vf", trim + TO_BGR, *limit, "-f", "rawvideo", "-"]
         err = tempfile.TemporaryFile()
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, bufsize=0)
         got = 0
@@ -109,9 +130,11 @@ class FfmpegFrameStore(SharedFrameStore):
             why = err.read().decode(errors="replace")[-2000:]
             if not got:
                 raise FFmpegError(f"no frames could be read from {self.video.name} ({rc}): {why}")
-            lost = self._expected - got
-            if (rc or why) and lost > 0 and not (lost <= 2 and _lost_at_end(self.video, lost, self._src_fps)):
-                raise SourceTruncated(got, self._expected, self._src_fps)
+            expected = self._end if self._end is not None else self._expected
+            lost = expected - (self._first + got)
+            if (rc or why) and lost > 0:
+                if expected != self._expected or lost > 2 or not _lost_at_end(self.video, lost, self._src_fps):
+                    raise SourceTruncated(self._first + got, expected, self._src_fps)
         finally:
             if p.poll() is None:
                 p.kill()
@@ -120,15 +143,12 @@ class FfmpegFrameStore(SharedFrameStore):
             err.close()
 
     def iter_batches(self):
-        src = 0
+        src = self._first
         try:
             for batch in self._batches():
-                keep = [k for k in range(len(batch)) if (src + k) % self.stride == 0 and src + k >= self._first
-                        and (self._end is None or src + k < self._end)]
+                keep = range(-src % self.stride, len(batch), self.stride)
                 src += len(batch)
                 if not keep:
-                    if self._end is not None and src >= self._end:
-                        break
                     continue
                 with self._cv:
                     while self._head - self._low > self.max_window and not self._stopped:

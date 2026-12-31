@@ -73,6 +73,22 @@ See [LTX on Apple Silicon](docs/kiyo-ltx.md#apple-silicon) for memory use and [m
 
 *The blue 詳細設定 button is Advanced. The rightmost column shows elapsed time for completed jobs.*
 
+### Resume after restarting your Mac
+
+Before starting, turn on **Advanced → Save progress for resume**. This is off by default.
+Choose an interval in whole minutes of source video (minimum 1, default 5). The log shows the latest saved position. For example,
+if you stop 38 minutes into a video at the default interval, the next run starts around minute 35.
+Stopping before the first interval finishes means starting over.
+
+- Click **Stop** to keep completed sections. Open the app again and click **Resume** when the row
+  says **Can resume**. Saved videos keep their original settings and output folder, even if you turn
+  the option off for new jobs.
+- **Pause** keeps the current position while the app stays open.
+- Allow extra disk space. Keep the source and the `.kukkiri-job` folder beside the output in place.
+  Saved sections are removed automatically after export. To start over, click **Remove**, confirm
+  deletion of saved progress and add the video again.
+- Saving progress and writing a patch file are mutually exclusive.
+
 ### Command line
 
 After the first launch, open Terminal in the project folder. To try the bundled example, run the first command.
@@ -81,12 +97,16 @@ Replace `input.mp4` or `movies/` with your own path in the other examples.
 ```sh
 .venv/bin/kukkiri restore docs/media/strawberry.mp4 --model kiyo-v4 -o strawberry-v4.mp4
 .venv/bin/kukkiri restore input.mp4 --model kiyo-ltx-v1.2 --max-1080p
+.venv/bin/kukkiri restore input.mp4 --save-progress --part-minutes 5 -o restored.mp4
 .venv/bin/kukkiri restore input.mp4 -o section.mp4 --start 37:45 --duration 30
 .venv/bin/kukkiri restore movies/ -o restored/
 ```
 
 The CLI defaults to `kiyo-v4` independently of the app's saved selection. A folder search includes subfolders
 and skips previous Kukkiri outputs. A failed or skipped file does not stop the rest of the batch.
+
+Repeat the same command with `--save-progress` to continue from the last saved section.
+Add `--restart` to discard the saved sections and start over.
 
 Full-video exports keep compatible subtitle tracks. Use `-o restored.mkv` for image subtitles.
 Section exports omit subtitles and may start at the preceding MP4 keyframe.

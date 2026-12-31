@@ -12,7 +12,7 @@ from PySide6.QtCore import QEvent, QLibraryInfo, QLocale, QProcess, QProcessEnvi
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPalette, QPen, QPixmap
 from kukkiri import custom
 from kukkiri.cli import APP_DEFAULT_MODEL as APP_DEFAULT_MODEL
-from kukkiri.cli import LTX_MIN_SIZE_PCT, MAC_LTX_MIN_GB, VIDEO_EXTS, _seconds, collect_videos, default_model
+from kukkiri.cli import LTX_MIN_SIZE_PCT, MAC_LTX_MIN_GB, MAC_PART_MIN, VIDEO_EXTS, _seconds, collect_videos, default_model
 from kukkiri.constants import DISCORD_INVITES, HF_REPO, PUBLIC_REPO
 from kukkiri.i18n import LANGUAGES, language, set_language, system_language, tr
 from kukkiri.mux import partial_path
@@ -22,6 +22,7 @@ from kukkiri.weights import MODELS, default_dir, download_size, is_ltx, missing,
 
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStyle,
     QTableWidget,
     QTableWidgetItem,
@@ -56,6 +58,10 @@ WHEN_DONE = (("Do nothing", ""), ("Sleep", "sleep"), *([] if MAC else [("Shut do
 WHEN_DONE_WAIT_S = 60
 WHEN_DONE_TIP = "What the PC does when every video in the queue is done (not when you press Stop). You get a minute to cancel."
 ADVANCED_TIP = "Choose the model, output folder and video quality"
+RESUME_TIP = "Resume saved videos with their original settings and output folder. New videos use the current settings."
+SAVE_PROGRESS_TIP = ("Save each completed interval of the source video. After stopping or restarting your Mac, "
+                     "resume from the last save. There is no save before the first interval. "
+                     "Requires extra disk space and cannot be used with patch files.")
 
 
 def _settings_icon() -> QIcon:
@@ -138,7 +144,7 @@ def _power(action: str) -> None:
 
 
 PROFILE_KEYS = ("model", "sensitivity", "vr", "ltx_strength", "ltx_min_size", "codec", "quality", "max_1080p",
-                "skip_check", "keep_fps", "patch")
+                "skip_check", "keep_fps", "patch", "save_progress", "part_minutes")
 PATCH_REFUSES = {"--start", "--duration", "--vr", "--gpus", "--max-1080p"}
 
 
@@ -261,8 +267,12 @@ class Job:
     status_args: dict | None = None
     output: Path | None = None
     eta: str = ""
+    profile: dict | None = None
+    saved_pct: float | None = None
 
     def status_text(self) -> str:
+        if self.status == "Stopped" and self.saved_pct:
+            return tr("Can resume")
         args = self.status_args or {}
         if "reason" in args:
             return tr(self.status, reason=tr(args["reason"]))
@@ -482,6 +492,15 @@ def _output_name(job: Job, model: str) -> str:
     return f"{job.src.stem}.kukkiri-{model}.{tag}.mp4"
 
 
+def _saved_progress(job: Job) -> float | None:
+    if (not MAC or not job.profile or not job.output or job.output.exists()
+            or job.output.is_symlink() or job_dir(job.output).is_symlink()):
+        return None
+    from kukkiri.split import saved_progress
+
+    return saved_progress(job.src, job.output)
+
+
 CUSTOM = "custom:"
 ADD_CUSTOM = "+custom"
 
@@ -666,14 +685,14 @@ class SettingsArea(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWidget(fields)
         self.setMinimumHeight(120)
-        for field in fields.findChildren(QComboBox) + fields.findChildren(QDoubleSpinBox):
+        for field in fields.findChildren(QComboBox) + fields.findChildren(QAbstractSpinBox):
             field.installEventFilter(self)
 
     def sizeHint(self):
         return self.widget().sizeHint()
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.Wheel and isinstance(obj, (QComboBox, QDoubleSpinBox)):
+        if event.type() == QEvent.Type.Wheel and isinstance(obj, (QComboBox, QAbstractSpinBox)):
             self.wheelEvent(event)
             return True
         return super().eventFilter(obj, event)
@@ -811,14 +830,39 @@ class MainWindow(QMainWindow):
         self.skip_check = QCheckBox()
         self.keep_fps = QCheckBox()
         self.patch = QCheckBox()
+        self.save_progress = QCheckBox()
+        self.part_minutes = QSpinBox()
         for box, key in ((self.max_1080p, "max_1080p"), (self.skip_check, "skip_check"), (self.keep_fps, "keep_fps"),
-                         (self.patch, "patch")):
+                         (self.patch, "patch"), (self.save_progress, "save_progress")):
             box.setChecked(self.settings.value(key, "false") == "true")
             box.toggled.connect(lambda on, k=key: self.settings.setValue(k, "true" if on else "false"))
         self._t(self.max_1080p.setText, "Limit to 1080p (faster for 4K videos)")
         self._t(self.skip_check.setText, "Restore even if a video looks uncensored")
         self._t(self.keep_fps.setText, "Keep videos over 30 fps at their full frame rate (kiyo-ltx, slower)")
         self._t(self.patch.setText, "Also write a patch file (alpha)")
+        if MAC:
+            self._t(self.save_progress.setText, "Save progress for resume")
+            self._t(self.part_minutes.setSuffix, " min")
+            self.part_minutes.setRange(1, 999999)
+            try:
+                minutes = int(self.settings.value("part_minutes", MAC_PART_MIN))
+            except (TypeError, ValueError):
+                minutes = MAC_PART_MIN
+            self.part_minutes.setValue(minutes if 1 <= minutes <= self.part_minutes.maximum() else MAC_PART_MIN)
+            self.part_minutes.valueChanged.connect(lambda n: self.settings.setValue("part_minutes", n))
+            if self.patch.isChecked():
+                self.save_progress.setChecked(False)
+            self.part_minutes.setEnabled(self.save_progress.isChecked())
+            self.save_progress.toggled.connect(self.part_minutes.setEnabled)
+            self.save_progress.toggled.connect(lambda on: on and self.patch.setChecked(False))
+            self.patch.toggled.connect(lambda on: on and self.save_progress.setChecked(False))
+            progress_info = QLabel()
+            progress_info.setPixmap(self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxInformation).pixmap(14, 14))
+            progress_row = QHBoxLayout()
+            for widget in (self.save_progress, self.part_minutes, progress_info):
+                self._t(widget.setToolTip, SAVE_PROGRESS_TIP)
+                progress_row.addWidget(widget)
+            progress_row.addStretch()
         from kukkiri.health import ram_bytes
 
         card_gb = max((gb for _, _, gb in self.gpus), default=0.0)
@@ -895,6 +939,7 @@ class MainWindow(QMainWindow):
                            ("", self.max_1080p),
                            ("", self.skip_check),
                            ("", self.keep_fps),
+                           *([("", progress_row)] if MAC else []),
                            ("", patch_row),
                            ("", resource_row),
                            *([] if MAC else [("GPU memory", self.gpu_memory)]), ("RAM", self.ram_limit),
@@ -1031,7 +1076,7 @@ class MainWindow(QMainWindow):
                             (self.folder_btn.setText, "Add folder"), (self.remove_btn.setText, "Remove"),
                             (self.up_btn.setToolTip, "Move up"), (self.down_btn.setToolTip, "Move down"),
                             (self.previews.setText, "Before/after previews"),
-                            (self.run_btn.setText, "Start"), (self.cancel_btn.setText, "Stop"),
+                            (lambda _: self._update_start_button(), "Start"), (self.cancel_btn.setText, "Stop"),
                             (lambda t: self.pause_btn.setText(tr("Resume") if self.pause_btn.isChecked() else t), "Pause"),
                             (self.pause_btn.setToolTip, "Pause the restore to use the PC for something else. Resume carries on where it stopped."),
                             (self.watch_btn.setText, "Watch"),
@@ -1734,7 +1779,8 @@ class MainWindow(QMainWindow):
                 "ltx_strength": spin(self.ltx_strength), "ltx_min_size": spin(self.ltx_min_size),
                 "codec": combo(self.codec), "quality": combo(self.quality), "max_1080p": check(self.max_1080p),
                 "skip_check": check(self.skip_check), "keep_fps": check(self.keep_fps),
-                "patch": check(self.patch)}
+                "patch": check(self.patch), "save_progress": check(self.save_progress),
+                "part_minutes": (self.part_minutes.value, lambda v: self.part_minutes.setValue(int(v)))}
 
     def _profiles(self) -> dict:
         try:
@@ -1761,7 +1807,7 @@ class MainWindow(QMainWindow):
             if key in values:
                 try:
                     widgets[key][1](values[key])
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
 
     def _save_profile(self) -> None:
@@ -1837,9 +1883,15 @@ class MainWindow(QMainWindow):
             self.table.setCellWidget(r, _PROGRESS, bar)
         self._save_queue()
 
+    def _update_start_button(self) -> None:
+        resume = any(j.saved_pct for j in self.jobs)
+        self.run_btn.setText(tr("Resume") if resume else tr("Start"))
+        self.run_btn.setToolTip(tr(RESUME_TIP) if resume else "")
+
     def _save_queue(self) -> None:
         if getattr(self, "_loading", False):
             return
+        self._update_start_button()
         drop = {id(j) for j in [j for j in self.jobs if j.status == "Done"][: max(0, len(self.jobs) - QUEUE_KEPT)]}
         rows = []
         for j in self.jobs:
@@ -1848,7 +1900,7 @@ class MainWindow(QMainWindow):
             status = j.status if j.status in ("Waiting", "Done", "Stopped") or j.status.startswith("Failed") else "Stopped"
             rows.append({"src": str(j.src), "start": j.start, "duration": j.duration, "status": status,
                          "args": j.status_args, "output": str(j.output) if j.output else "",
-                         "eta": j.eta if status == "Done" else ""})
+                         "eta": j.eta if status == "Done" else "", "profile": j.profile if status != "Done" else None})
         self.settings.setValue("queue", json.dumps(rows))
 
     def load_queue(self) -> None:
@@ -1861,6 +1913,7 @@ class MainWindow(QMainWindow):
             self._put_back(rows)
         finally:
             self._loading = False
+        self._update_start_button()
         left = next((r for r, j in enumerate(self.jobs) if j.status != "Done"), None)
         QTimer.singleShot(0, lambda: self.table.scrollToBottom() if left is None else self.table.scrollToItem(
             self.table.item(left, 0), QAbstractItemView.ScrollHint.PositionAtTop))
@@ -1880,7 +1933,13 @@ class MainWindow(QMainWindow):
             if status != "Waiting":
                 # Older queues stored the elapsed time with a translated label.
                 elapsed = re.search(r"\d+:\d{2}:\d{2}", item.get("eta") or "")
-                self._set(n, status, 100 if status == "Done" else None,
+                job = self.jobs[n]
+                if MAC and status != "Done":
+                    job.profile = self._saved_profile(job, item.get("profile"))
+                    job.saved_pct = _saved_progress(job)
+                    if job.saved_pct is None:
+                        job.profile = None
+                self._set(n, status, 100 if status == "Done" else job.saved_pct,
                           elapsed.group() if elapsed else None, **(item.get("args") or {}))
 
     def _remove_finished(self) -> None:
@@ -1978,15 +2037,27 @@ class MainWindow(QMainWindow):
             if r == self.current:
                 continue
             job = self.jobs[r]
-            if job.status == "Stopped" and job.output:
+            saved = _saved_progress(job)
+            if saved and QMessageBox.question(
+                self, "kukkiri", tr("Remove {name} and delete its saved progress?", name=job.src.name),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                continue
+            if r == self.current:
+                continue
+            if job.output and (saved is not None or (not MAC and job.status == "Stopped")):
                 from kukkiri.split import JobBusy, _lock, _unlock
 
                 try:
                     held = _lock(job_dir(job.output))
                 except (JobBusy, OSError):
                     held = None
+                if MAC and held is None:
+                    continue
                 if held is not None:
                     try:
+                        if MAC and _saved_progress(job) != saved:
+                            continue
                         shutil.rmtree(job_dir(job.output), ignore_errors=True)
                         _remove_partial(job.output)
                     finally:
@@ -2026,16 +2097,44 @@ class MainWindow(QMainWindow):
             self._save_queue()
 
 
+    def _restore_profile(self) -> dict:
+        profile = {key: get() for key, (get, _) in self._profile_widgets().items()}
+        return dict(profile, base=self._model(), weights=str(self._weights_dir().absolute()))
+
+    def _saved_profile(self, job: Job, profile) -> dict | None:
+        # Persist values, never a command line. Only resume an output named by this GUI.
+        if not isinstance(profile, dict) or not job.output:
+            return None
+        if any(type(profile.get(k)) is not type(v) for k, v in self._restore_profile().items()):
+            return None
+        if (not profile["save_progress"] or profile["patch"]
+                or not 1 <= profile["part_minutes"] <= self.part_minutes.maximum()):
+            return None
+        model = profile["model"]
+        if profile["base"] not in MODELS or not Path(profile["weights"]).is_absolute():
+            return None
+        if model != profile["base"] and not (model.startswith(CUSTOM) and Path(model[len(CUSTOM):]).is_absolute()):
+            return None
+        stem = Path(_output_name(job, profile["base"])).stem
+        if not re.fullmatch(re.escape(stem) + r"(?: \(\d+\))?\.mp4", job.output.name):
+            return None
+        return profile
+
     def _start_queue(self) -> None:
-        weights = self._weights_dir()
-        if missing(weights, self._version()) and pending_bytes(self._version(), weights):
+        current = self._restore_profile()
+        profiles = (j.profile or current for j in self.jobs if j.status != "Done")
+        models = dict.fromkeys((p["base"], p["weights"]) for p in profiles)
+        for model, folder in models:
+            weights, version = Path(folder), version_of(model)
+            if not missing(weights, version) or not pending_bytes(version, weights):
+                continue
             msg = tr("kukkiri needs the {model} model weights (about {size}). Download them now into\n{weights}?",
-                     model=self._model(), weights=weights, size=download_size(self._version(), weights))
+                     model=model, weights=weights, size=download_size(version, weights))
             if QMessageBox.question(self, "kukkiri", msg) != QMessageBox.StandardButton.Yes:
                 return
         for i, j in enumerate(self.jobs):
             if j.status not in ("Waiting", "Stopped", "Done"):
-                self._set(i, "Waiting", 0, "", "")
+                self._set(i, "Stopped" if j.saved_pct is not None else "Waiting", j.saved_pct or 0, "", "")
         self.run_btn.setEnabled(False)
         self.cancelled = False
         self._ran = False
@@ -2055,36 +2154,45 @@ class MainWindow(QMainWindow):
             return
         self._ran = True
         job = self.jobs[self.current]
-        outdir = Path(self.outdir.text()) if self.outdir.text() else job.src.parent
-        model = self._model()
-        job.output = outdir / _output_name(job, model)
-        n = 2
-        while job.output.exists():
-            job.output = outdir / _output_name(job, model).replace(".mp4", f" ({n}).mp4")
-            n += 1
-        args = ["-m", "kukkiri", "restore", str(job.src), "-o", str(job.output), "--weights", str(self._weights_dir()),
-                "--model", self._custom() or model]
+        saved = _saved_progress(job)
+        if saved is not None and job.profile:
+            profile = job.profile
+            self.log.appendPlainText(tr(RESUME_TIP))
+        else:
+            profile = self._restore_profile()
+            job.profile = profile if MAC and profile["save_progress"] and not profile["patch"] else None
+            outdir = Path(self.outdir.text()).absolute() if self.outdir.text() else job.src.parent
+            target = outdir / _output_name(job, profile["base"])
+            job.output = target
+            n = 2
+            while job.output.exists() or (MAC and (job.output.is_symlink() or job_dir(job.output).exists())):
+                job.output = target.with_stem(f"{target.stem} ({n})")
+                n += 1
+        job.saved_pct = None
+        model = profile["base"]
+        args = ["-m", "kukkiri", "restore", str(job.src), "-o", str(job.output), "--weights", profile["weights"],
+                "--model", profile["model"].removeprefix(CUSTOM)]
         if self.previews.isChecked():
             args.append("--previews")
-        if self.sensitivity.currentData() != "normal":
-            args += ["--sensitivity", self.sensitivity.currentData()]
-        if self.max_1080p.isChecked():
+        if profile["sensitivity"] != "normal":
+            args += ["--sensitivity", profile["sensitivity"]]
+        if profile["max_1080p"]:
             args.append("--max-1080p")
-        if self.skip_check.isChecked():
+        if profile["skip_check"]:
             args.append("--skip-check")
-        if self.keep_fps.isChecked():
+        if profile["keep_fps"]:
             args.append("--keep-fps")
-        if round(self.ltx_strength.value(), 2) != 1.0 and is_ltx(version_of(model)):
-            args += ["--ltx-strength", f"{self.ltx_strength.value():g}"]
-        if round(self.ltx_min_size.value()) != LTX_MIN_SIZE_PCT and is_ltx(version_of(model)):
-            args += ["--ltx-min-size", f"{self.ltx_min_size.value():g}"]
+        if round(profile["ltx_strength"], 2) != 1.0 and is_ltx(version_of(model)):
+            args += ["--ltx-strength", f"{profile['ltx_strength']:g}"]
+        if round(profile["ltx_min_size"]) != LTX_MIN_SIZE_PCT and is_ltx(version_of(model)):
+            args += ["--ltx-min-size", f"{profile['ltx_min_size']:g}"]
         if self.vr.currentData() and not MAC:
             args += ["--vr", "sbs"] + (["--vr-lens", "fisheye"] if self.vr.currentData() == "sbs-fisheye" else [])
         args += self._gpu_args()
-        if self.codec.currentData() != "h264":
-            args += ["--codec", self.codec.currentData()]
-        if self.quality.currentData() != "same":
-            args += ["--quality", self.quality.currentData()]
+        if profile["codec"] != "h264":
+            args += ["--codec", profile["codec"]]
+        if profile["quality"] != "same":
+            args += ["--quality", profile["quality"]]
         for flag, box in (("--gpu-memory", self.gpu_memory), ("--ram", self.ram_limit), ("--gpu-time", self.gpu_time)):
             if box.currentData() and not (MAC and flag != "--ram"):
                 args += [flag, box.currentData()]
@@ -2092,7 +2200,9 @@ class MainWindow(QMainWindow):
             args += ["--start", job.start]
         if job.duration:
             args += ["--duration", job.duration]
-        if self.patch.isChecked():
+        if job.profile:
+            args += ["--save-progress", "--part-minutes", str(profile["part_minutes"])]
+        if profile["patch"]:
             if not _patch_fits(args):
                 self.log.appendPlainText(tr("No patch file for this video: it does not work with a section, VR, Limit to 1080p or all GPUs yet."))
             else:
@@ -2100,6 +2210,7 @@ class MainWindow(QMainWindow):
         self._partial = ""
         self._skip_reason = ""
         self._done = False
+        self._saving_progress = False
         self._part_kept = False
         self.proc = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
@@ -2114,7 +2225,9 @@ class MainWindow(QMainWindow):
         self._log_full(f"--- {job.src.name} -> {job.output}")
         self._log_full("$ kukkiri " + " ".join(args[2:] if args[:2] == ["-m", "kukkiri"] else args))
         self.log.appendPlainText(f"--- {job.src.name} -> {job.output}")
-        self._set(self.current, "Starting", 0, "", "")
+        self._set(self.current, "Starting", saved or 0, "", "")
+        if MAC:
+            self.settings.sync()
         self._began, self._paused_at = time.monotonic(), None
         self.cancel_btn.setEnabled(True)
         self.pause_btn.setEnabled(True)
@@ -2151,6 +2264,10 @@ class MainWindow(QMainWindow):
                 self._part_kept = True
             if line.startswith("done:"):
                 self._done = True
+            elif line.startswith("saving progress:"):
+                self._saving_progress = True
+            elif line.startswith("saved through: "):
+                line = tr("Saved progress through {time}.", time=line.removeprefix("saved through: "))
             elif line.startswith("skipped:"):
                 self._skip_reason = line[len("skipped:"):].strip()
             elif line.startswith("check:"):
@@ -2172,10 +2289,17 @@ class MainWindow(QMainWindow):
             self._log_full(self._log_held)
             self._log_held = None
         self._log_full(f"(exit code {code}{f' = 0x{code & 0xFFFFFFFF:08X}' if code < 0 or code > 255 else ''})")
+        # A split restore publishes the finished MP4 atomically, even if stopped
+        # just before the worker can report completion.
+        if MAC and self.cancelled and self._saving_progress and job.output and job.output.is_file():
+            self._done = True
         self._end_watch(row, done=(code == 0 or self._done) and not (self.cancelled and not self._done))
+        job.saved_pct = _saved_progress(job) if not self._done else None
+        if job.saved_pct is None:
+            job.profile = None
         if self.cancelled and not self._done:
-            self._set(row, "Stopped", 0, "", "")
-            if job.output and job.output.exists():
+            self._set(row, "Stopped", job.saved_pct or 0, "", "")
+            if job.output and job.output.exists() and not self._saving_progress:
                 job.output.unlink()
             _remove_partial(job.output)
         elif code == 0 or self._done:
@@ -2185,7 +2309,7 @@ class MainWindow(QMainWindow):
             reason = self._skip_reason.split("(")[0].strip() or "nothing to restore"
             self._set(row, "Skipped: {reason}", 0, "", "", reason=reason)
         else:
-            self._set(row, "Failed (exit {code}), see log", None, "", "", code=code)
+            self._set(row, "Failed (exit {code}), see log", job.saved_pct, "", "", code=code)
             if code != BUSY_EXIT and not self._part_kept:
                 _remove_partial(job.output)
         self.proc = None

@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -57,6 +58,23 @@ def plan(src: Path, n_parts: int, fps: float, n_frames: int, cut_tv: float, stri
     return list(zip(bounds, bounds[1:]))
 
 
+def _mac_plan(n_frames: int, fps: float, stride: int, minutes: float,
+              repeats: list[int] | None = None) -> list[tuple[int, int]]:
+    """Cut on the output timeline, even when the input is one unbroken shot."""
+    step = max(1.0, minutes * 60 * fps / stride)
+    bounds = [0]
+    if repeats:
+        written = 0
+        for i, count in enumerate(repeats):
+            if count and written >= round(len(bounds) * step):
+                bounds.append(i * stride)
+            written += count
+    else:
+        while (cut := round(len(bounds) * step) * stride) < n_frames:
+            bounds.append(cut)
+    bounds.append(n_frames)
+    return list(zip(bounds, bounds[1:]))
+
 
 JOB_SUFFIX = ".kukkiri-job"
 TRUNCATED_EXIT = 86
@@ -67,9 +85,40 @@ def job_dir(dst: Path) -> Path:
     return Path(dst).with_name(Path(dst).name + JOB_SUFFIX)
 
 
-def _write_json(path: Path, obj) -> None:
-    import json
+def _whole_part(job: Path, meta: dict, i: int) -> bool:
+    try:
+        a, b = meta["parts"][i]
+        stride = meta["stride"]
+        want = len(range(-(-a // stride) * stride, b, stride))
+        result = json.loads((job / f"part{i:03d}.json").read_text())
+        path = part_path(job, i, meta["identity"]["config"]["codec"])
+        return (0 < result["output_bytes"] == path.stat().st_size
+                and (result["frames"] == want or _short_end_ok(result["frames"], want, i, meta)))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
+        return False
 
+
+def saved_progress(src: Path, dst: Path) -> float | None:
+    """Return the contiguous saved percentage, including zero for a matching job."""
+    job = job_dir(dst)
+    try:
+        meta = json.loads((job / "job.json").read_text())
+        ident = meta["identity"]
+        st = src.stat()
+        if (ident["source"] != str(src.resolve()) or ident["size"] != st.st_size
+                or ident["mtime_ns"] != st.st_mtime_ns):
+            return None
+        end = 0
+        for i, (a, b) in enumerate(meta["parts"]):
+            if a != end or not _whole_part(job, meta, i):
+                break
+            end = b
+        return 100.0 * end / meta["parts"][-1][1]
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
+        return None
+
+
+def _write_json(path: Path, obj) -> None:
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w") as f:
         f.write(json.dumps(obj))
@@ -151,8 +200,6 @@ def _identity(src: Path, cfg, threshold: float | None, weights_dir: Path, sectio
 
     from kukkiri import __version__
     from kukkiri.remaster import made_with
-
-    import json
 
     st = Path(src).stat()
     meta = made_with(cfg, weights_dir)
@@ -238,7 +285,6 @@ def _wait_for_windows_process(pid: int) -> bool:
 
 
 def run_parts(job: Path, parts: list[int], weights_dir: Path, ffmpeg: str = "ffmpeg") -> None:
-    import json
     import sys
     import threading
 
@@ -304,6 +350,8 @@ def _part_out(repeats: list[int] | None, a: int, b: int, done: int, stride: int 
 
 
 def _short_end_ok(got: int, want: int, i: int, meta: dict) -> bool:
+    if "part_minutes" in meta:
+        return got == want
     return i == len(meta["parts"]) - 1 and want - max(2, round(meta["fps"])) <= got <= want
 
 
@@ -325,12 +373,16 @@ class _Truncated(Exception):
         self.expected = expected
 
 
-def remaster_split(src, dst, weights_dir, *, config, gpus: list[int], part_minutes: float = 10.0,
+def remaster_split(src, dst, weights_dir, *, config, gpus: list[int | None], part_minutes: float = 10.0,
                    threshold: float | None = None, ffmpeg: str = "ffmpeg", progress=None, original=None,
                    section=None, restart: bool = False, subtitles=None, live_dir=None, **_):
     import shutil
 
+    from kukkiri.errors import Explained
+
     job = job_dir(dst)
+    if Path(dst).resolve() == Path(original or src).resolve() or job.is_symlink():
+        raise Explained("Choose a separate output path for the restored video.")
 
     def seen():
         try:
@@ -378,24 +430,22 @@ def remaster_split(src, dst, weights_dir, *, config, gpus: list[int], part_minut
 
 def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpeg, progress, original, section,
                 repaired: int | None, subtitles=None, live_dir=None):
-    import json
     import shutil
     import subprocess
     import threading
     import time
 
-    from kukkiri.device import nvidia
+    from kukkiri.device import Device, nv_video, nvidia, pick
+    from kukkiri.errors import Explained
     from kukkiri.mux import LiveMuxer, output_comment
     from kukkiri.remaster import ProgressEvent, RemasterResult, _output_size, made_with, remaster, stream_rate
     from kukkiri.video_io import frame_repeats, probe
     from kukkiri.video_io_gpu import gpu_readable_source, repair_source
 
-    if not nvidia():
+    mac = not nv_video() and pick() is Device.MPS and gpus == [None]
+    if not mac and not nvidia():
         raise RuntimeError("--gpus needs NVIDIA GPUs (a restore is not split across AMD GPUs yet)")
-    from kukkiri.device import nv_video
-    from kukkiri.errors import Explained
-
-    if not nv_video():
+    if not mac and not nv_video():
         raise Explained("--gpus (a restore split into parts) needs NVIDIA's video decoder, and its libraries (nvcuvid, "
                         "nvidia-encode) are not available here: restore without --gpus")
     t0 = time.time()
@@ -404,19 +454,28 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
     job = job_dir(dst)
     comment = output_comment(made_with(cfg, weights_dir))
     ident = _identity(given, cfg, threshold, weights_dir, section)
+    if mac:
+        ident["mtime_ns"] = given.stat().st_mtime_ns
     meta_path = job / "job.json"
     try:
         meta = json.loads(meta_path.read_text()) if meta_path.exists() else None
     except ValueError:
         meta = None
+    if mac and meta_path.exists() and (not isinstance(meta, dict) or not _same_job(meta.get("identity"), ident)
+                                       or not isinstance(meta.get("readable"), str)):
+        raise Explained("The saved restore uses a different video or settings, or its record is damaged. "
+                        "Use the original video and settings, another output name, or --restart to start over.")
     if meta is None:
+        if mac and any(p.name not in {"job.json.tmp", "section.mp4.tmp", "section.mp4", "source_readable.mp4",
+                                     "source_repaired.mp4"} for p in job.iterdir()):
+            raise Explained(f"Cannot identify the files in {job}. Choose another output name.")
         _clear(job)
     if meta is not None and (not _same_job(meta.get("identity"), ident) or (repaired is not None and not meta.get("repaired"))):
         _clear(job)
         meta = None
     if meta is not None:
         meta["identity"] = ident
-    if progress:
+    if progress and (not mac or meta is None):
         progress(ProgressEvent(0.0, "preparing", 0, 0))
     readable = Path(meta["readable"]) if meta is not None else None
     if readable is not None and readable.parent != job.resolve() and readable != Path(ident["source"]):
@@ -439,25 +498,43 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
 
         raise SourceTruncated(n_src, repaired, fps)
     if not n_src:
+        if mac and meta is not None:
+            raise Explained("Could not verify the saved video's frame count. The saved sections have been kept.")
         _clear(job)
         return remaster(src, dst, weights_dir, config=cfg, threshold=threshold, ffmpeg=ffmpeg, progress=progress,
                         subtitles=subtitles, live_dir=live_dir, **({"original": original} if original else {}))
-    height, width = int(info.get("height") or 0), int(info.get("width") or 0)
-    scale_to = None if cfg.vr else _output_size(height, width, cfg.max_pixels)
+    fps_out = fps / stride
+    try:
+        repeats = frame_repeats(readable, fps_out, n_src, float(info.get("duration") or 0), stride)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        repeats = None
     if meta is None:
-        n_parts = max(len(gpus), round(n_src / fps / 60 / part_minutes))
-        bounds = plan(readable, n_parts, fps, n_src, cfg.cut_tv, stride, scale_to)
+        if mac:
+            bounds = _mac_plan(n_src, fps, stride, part_minutes, repeats)
+        else:
+            height, width = int(info.get("height") or 0), int(info.get("width") or 0)
+            scale_to = None if cfg.vr else _output_size(height, width, cfg.max_pixels)
+            n_parts = max(len(gpus), round(n_src / fps / 60 / part_minutes))
+            bounds = plan(readable, n_parts, fps, n_src, cfg.cut_tv, stride, scale_to)
         meta = {"identity": ident, "readable": str(readable), "parts": [list(b) for b in bounds],
                 "repaired": repaired is not None}
-    elif meta["readable"] != str(readable):
+        if mac:
+            meta["part_minutes"] = part_minutes
+    elif mac:
+        interval = meta.get("part_minutes")
+        if (not isinstance(interval, (int, float)) or not 0 < interval < float("inf")
+                or meta.get("stride") != stride or meta.get("fps") != fps
+                or meta.get("parts") != [list(b) for b in _mac_plan(n_src, fps, stride, interval, repeats)]):
+            raise Explained("The saved restore no longer matches the video timing. Use another output name or --restart.")
+    if meta["readable"] != str(readable):
         meta["readable"] = str(readable)
     meta["cap_source"] = str((job / "section.mp4").resolve()) if section is not None else str(given.resolve())
     meta["fps"], meta["stride"] = fps, stride
     _write_json(meta_path, meta)
     bounds = meta["parts"]
+    if mac:
+        print(f"saving progress: {len(bounds)} sections in {job}", file=sys.stderr, flush=True)
     _check_disk(dst, given, job)
-    fps_out = fps / stride
-    repeats = frame_repeats(readable, fps_out, n_src, float(info.get("duration") or 0), stride)
 
     def n_kept(a: int, b: int) -> int:
         return len(range(-(-a // stride) * stride, b, stride))
@@ -466,14 +543,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
         return sum(repeats[-(-a // stride) : -(-b // stride)]) if repeats else n_kept(a, b)
 
     total_out = n_out(0, n_src)
-    def whole(i: int) -> bool:
-        try:
-            r = json.loads((job / f"part{i:03d}.json").read_text())
-            return part_path(job, i, cfg.codec).stat().st_size == r["output_bytes"]
-        except (OSError, ValueError, KeyError):
-            return False
-
-    done = {i: n_out(*bounds[i]) for i in range(len(bounds)) if whole(i)}
+    done = {i: n_out(*bounds[i]) for i in range(len(bounds)) if _whole_part(job, meta, i)}
     for i in set(range(len(bounds))) - set(done):
         (job / f"part{i:03d}.json").unlink(missing_ok=True)
         for stale in (part_path(job, i, cfg.codec), part_path(job, i, cfg.codec).with_suffix(f".{cfg.codec}.tmp")):
@@ -481,6 +551,9 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
     todo = [i for i in range(len(bounds)) if i not in done]
     if done:
         print(f"resuming: {len(done)} of {len(bounds)} parts already restored", file=sys.stderr, flush=True)
+        if mac and progress:
+            saved = sum(done.values())
+            progress(ProgressEvent(min(99.0, 100.0 * saved / total_out), "preparing", saved, total_out))
     finished = {i: threading.Event() for i in range(len(bounds))}
     for i in done:
         finished[i].set()
@@ -648,6 +721,10 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                     f.close()
             results.append((written, r))
             written += n_out(*bounds[i])
+            if mac and i in todo:
+                seconds = round(written / fps_out)
+                print(f"\nsaved through: {seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}",
+                      file=sys.stderr, flush=True)
         if mux is None:
             raise RuntimeError("nothing to join")
         mux.stdin.flush()
@@ -677,7 +754,17 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
         raise
     if progress:
         progress(ProgressEvent(99.0, "remux", total_out, total_out, 5.0))
+    if mac:
+        # Keep the watchable .part beside the output, but only publish the final
+        # file once FFmpeg has finished copying audio and writing the MP4 index.
+        mux.dst = job / ("joined" + dst.suffix)
     mux.close()
+    output_info = probe(mux.dst)
+    if mac:
+        if output_info["nb_frames"] and output_info["nb_frames"] != total_out:
+            raise Explained(f"Joined {output_info['nb_frames']} of {total_out} frames. The saved sections have been kept.")
+        _fsync(mux.dst)
+        mux.dst.replace(dst)
     for t in threads:
         if t.is_alive():
             t.join()
@@ -689,7 +776,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
         frames_touched=sum(r["frames_touched"] for _, r in results), n_tracks=sum(r["n_tracks"] for _, r in results),
         n_clips=sum(r["n_clips"] for _, r in results), detect_s=0.0, remaster_s=round(time.time() - t0, 1),
         total_s=round(time.time() - t0, 1), width=first_r["width"], height=first_r["height"], fps=round(fps_out, 3),
-        source_bitrate=first_r["source_bitrate"], output_bitrate=int(probe(dst).get("bit_rate") or 0),
+        source_bitrate=first_r["source_bitrate"], output_bitrate=int(output_info.get("bit_rate") or 0),
         output_bytes=dst.stat().st_size,
         tracks=[(s + off, e + off, a) for off, r in results for s, e, a in r["tracks"]],
         face_tracks=[(s + off, e + off) for off, r in results for s, e in r.get("face_tracks", [])],

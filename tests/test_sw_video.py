@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from kukkiri.errors import FFmpegError
-from kukkiri.video_io import iter_frames, probe
+from kukkiri.video_io import frame_rate_mode, iter_frames, probe
 from kukkiri.video_io_sw import FfmpegFrameStore, FfmpegVideoWriter, _resize_frame
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
@@ -34,6 +34,26 @@ def test_store_reads_every_frame_in_order(clip, stride):
         s[0]
     with pytest.raises(IndexError):
         s[n]
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_resumed_ranges_match_one_pass_with_gaps_and_global_stride(tmp_path, monkeypatch, indexed):
+    path = tmp_path / "gaps.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30000/1001:duration=4",
+                    "-vf", "select='not(between(mod(n,20),5,9))'", *frame_rate_mode("ffmpeg", "passthrough"),
+                    "-output_ts_offset", "3", "-g", "15", "-c:v", "libx264", str(path)], check=True)
+    total = probe(path)["nb_frames"]
+    expected = [f for batch in FfmpegFrameStore(path).iter_batches() for f in batch][::3]
+    if not indexed:
+        monkeypatch.setattr("kukkiri.video_io_sw._packet_times", lambda video: ())
+    actual = []
+    for start, end in [(0, 17), (17, 18), (18, 55), (55, total)]:
+        store = FfmpegFrameStore(path, start=start, end=end, stride=3)
+        count = len(store)
+        part = [f for batch in store.iter_batches() for f in batch]
+        assert len(part) == len(store) == count
+        actual.extend(part)
+    assert torch.equal(torch.stack(actual), torch.stack(expected))
 
 
 @pytest.mark.parametrize("size", [(65, 97), (57, 87)])
